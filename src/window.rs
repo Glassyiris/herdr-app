@@ -6133,6 +6133,22 @@ fn shadow(el: Div, s: Option<&str>) -> Div {
     }
 }
 
+fn node_paints_background(n: &Node, focused: bool) -> bool {
+    n.background.is_some()
+        || (focused && n.focus.as_ref().is_some_and(|f| f.background.is_some()))
+}
+
+/// The `#herdr` backdrop color. When `window_blur` is enabled and the root
+/// layout node paints its own background, `#herdr` stays transparent so an
+/// opaque theme `background` does not block frosted glass behind it.
+fn root_window_background(window_blur: bool, root_has_background: bool, background: Hsla) -> Hsla {
+    if window_blur && root_has_background {
+        gpui::transparent_black()
+    } else {
+        background
+    }
+}
+
 impl Render for AppWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::bench::count(&crate::bench::WINDOW);
@@ -6181,9 +6197,14 @@ impl Render for AppWindow {
         }
         let focused = self.focused_path(window, cx);
         let mut rendered_dividers = HashSet::new();
-        let background = c("background");
+        let root = self.shown_chrome();
+        let background = root_window_background(
+            self.chrome.window_blur,
+            node_paints_background(root, focused.contains(&root.id)),
+            c("background"),
+        );
         let scope = corners::Scope::root(self.chrome.window_blur, background);
-        let tree = self.render_node(self.shown_chrome(), &focused, None, scope, &mut rendered_dividers, cx);
+        let tree = self.render_node(root, &focused, None, scope, &mut rendered_dividers, cx);
         let tree = self.window_frame(tree, window, cx);
         let overlays = self.render_overlays(window.viewport_size(), &mut rendered_dividers, cx);
         // GPUI drops a removed handle without sending its hover-leave callback.
@@ -6327,6 +6348,39 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blurred_layout_root_background_omits_opaque_window_backdrop() {
+        use crate::layout::{Axis, Background, FocusLook, Node};
+
+        let opaque: gpui::Hsla = gpui::rgb(0x1f1d2e).into();
+        let translucent = opaque.opacity(0.6);
+
+        // Non-blurred layouts always keep the theme backdrop on `#herdr`.
+        assert_eq!(super::root_window_background(false, false, opaque), opaque);
+        assert_eq!(super::root_window_background(false, true, opaque), opaque);
+
+        // Blurred layouts without a root background keep the theme backdrop
+        // (preserves existing themes that set `colors.background` transparent).
+        assert_eq!(super::root_window_background(true, false, translucent), translucent);
+        assert_eq!(super::root_window_background(true, false, opaque), opaque);
+
+        // Blurred layouts whose root node paints its own background omit `#herdr`'s
+        // backdrop so an opaque `colors.background` does not defeat window blur.
+        assert_eq!(super::root_window_background(true, true, opaque), gpui::transparent_black());
+
+        let mut root = Node::container("root", Axis::Row, vec![]);
+        assert!(!super::node_paints_background(&root, false));
+        assert!(!super::node_paints_background(&root, true));
+
+        root.focus = Some(FocusLook { border: None, background: Some("surface".into()) });
+        assert!(!super::node_paints_background(&root, false));
+        assert!(super::node_paints_background(&root, true));
+
+        root.background = Some(Background::Color("surface".into()));
+        assert!(super::node_paints_background(&root, false));
+        assert!(super::node_paints_background(&root, true));
+    }
+
     #[test]
     fn wsl_reconnect_wait_shows_status_after_three_failures_and_caps_backoff() {
         use std::time::Duration;
