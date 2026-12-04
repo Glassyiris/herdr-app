@@ -155,10 +155,11 @@ impl PlatformTextSystem for AppleTextSystem {
                 lock.font_ids_by_font_key[&font_key].as_ref()
             };
 
-            let candidate_properties = candidates
+            let mut candidate_properties = candidates
                 .iter()
                 .map(|font_id| lock.fonts[font_id.0].properties())
                 .collect::<SmallVec<[_; 4]>>();
+            normalize_apple_medium_weights(&mut candidate_properties);
 
             let ix = font_kit::matching::find_best_match(
                 &candidate_properties,
@@ -701,6 +702,30 @@ fn fontkit_weight(value: FontWeight) -> FontkitWeight {
     FontkitWeight(value.0)
 }
 
+// HERDR: CoreText uses NSFontWeightMedium (kCTFontWeightTrait ≈ 0.23) for macOS system
+// Medium faces (.SFNS-Medium, HelveticaNeue-Medium, PingFangSC-Medium, etc.), which
+// zed-font-kit maps to Weight(530.0) instead of 500.0. CSS Fonts 4 matching in
+// font_kit::matching::find_best_match then falls back to Regular (400.0) for
+// FontWeight::MEDIUM (500.0). Normalize Apple's NSFontWeightMedium band to 500.0
+// when the family does not already have an exact 500.0 face for that style/stretch.
+fn normalize_apple_medium_weights(candidates: &mut [font_kit::properties::Properties]) {
+    let mut to_normalize = SmallVec::<[usize; 4]>::new();
+    for (ix, candidate) in candidates.iter().enumerate() {
+        if (candidate.weight.0 - 530.0).abs() < 1.0
+            && !candidates.iter().any(|other| {
+                other.style == candidate.style
+                    && other.stretch == candidate.stretch
+                    && other.weight == FontkitWeight::MEDIUM
+            })
+        {
+            to_normalize.push(ix);
+        }
+    }
+    for ix in to_normalize {
+        candidates[ix].weight = FontkitWeight::MEDIUM;
+    }
+}
+
 fn fontkit_style(style: FontStyle) -> FontkitStyle {
     match style {
         FontStyle::Normal => FontkitStyle::Normal,
@@ -837,13 +862,6 @@ mod tests {
     #[test]
     fn test_layout_line_breaks_ligatures_between_runs() {
         let fonts = AppleTextSystem::new();
-        fonts
-            .add_fonts(vec![
-                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
-                    .as_slice()
-                    .into(),
-            ])
-            .unwrap();
         let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
             let runs = runs
                 .iter()
@@ -857,31 +875,38 @@ mod tests {
                 .collect()
         };
 
-        let lilex = fonts.font_id(&font("Lilex")).unwrap();
-        let gt = glyphs(">", &[(lilex, 1)])[0];
-        assert_ne!(glyphs(">>>", &[(lilex, 3)]), vec![gt; 3], ">>> as one run");
-        assert_eq!(
-            glyphs(">>>", &[(lilex, 1), (lilex, 1), (lilex, 1)]),
-            vec![gt; 3]
-        );
-        let mut split = glyphs(">>", &[(lilex, 2)]);
-        split.push(gt);
-        assert_eq!(glyphs(">>>", &[(lilex, 2), (lilex, 1)]), split);
-        let mut split = vec![gt];
-        split.extend(glyphs(">>", &[(lilex, 2)]));
-        assert_eq!(glyphs(">>>", &[(lilex, 1), (lilex, 2)]), split);
-
-        // Distinct font ids that resolve to the same font.
-        let zed_mono = fonts.font_id(&font(".ZedMono")).unwrap();
-        let mut no_fallbacks = font("Lilex");
-        no_fallbacks.fallbacks = Some(FontFallbacks(Arc::new(Vec::new())));
-        let no_fallbacks = fonts.font_id(&no_fallbacks).unwrap();
-        for other in [zed_mono, no_fallbacks] {
-            assert_ne!(lilex, other);
+        // HERDR: vendored crates.io tarball omits Zed's repo-only Lilex test font;
+        // run the Lilex assertions when present while keeping system-font assertions active.
+        let lilex_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        if let Ok(lilex_bytes) = std::fs::read(&lilex_path) {
+            fonts.add_fonts(vec![lilex_bytes.into()]).unwrap();
+            let lilex = fonts.font_id(&font("Lilex")).unwrap();
+            let gt = glyphs(">", &[(lilex, 1)])[0];
+            assert_ne!(glyphs(">>>", &[(lilex, 3)]), vec![gt; 3], ">>> as one run");
             assert_eq!(
-                glyphs(">>>", &[(lilex, 1), (other, 1), (lilex, 1)]),
+                glyphs(">>>", &[(lilex, 1), (lilex, 1), (lilex, 1)]),
                 vec![gt; 3]
             );
+            let mut split = glyphs(">>", &[(lilex, 2)]);
+            split.push(gt);
+            assert_eq!(glyphs(">>>", &[(lilex, 2), (lilex, 1)]), split);
+            let mut split = vec![gt];
+            split.extend(glyphs(">>", &[(lilex, 2)]));
+            assert_eq!(glyphs(">>>", &[(lilex, 1), (lilex, 2)]), split);
+
+            // Distinct font ids that resolve to the same font.
+            let zed_mono = fonts.font_id(&font(".ZedMono")).unwrap();
+            let mut no_fallbacks = font("Lilex");
+            no_fallbacks.fallbacks = Some(FontFallbacks(Arc::new(Vec::new())));
+            let no_fallbacks = fonts.font_id(&no_fallbacks).unwrap();
+            for other in [zed_mono, no_fallbacks] {
+                assert_ne!(lilex, other);
+                assert_eq!(
+                    glyphs(">>>", &[(lilex, 1), (other, 1), (lilex, 1)]),
+                    vec![gt; 3]
+                );
+            }
         }
 
         // Empty runs between two runs of one font.
@@ -1032,5 +1057,175 @@ mod tests {
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
+    }
+
+    #[test]
+    fn test_normalize_apple_medium_weights_unit() {
+        use font_kit::properties::{Properties, Stretch, Style, Weight};
+
+        // Apple system font family: Medium reported as 530.0 from NSFontWeightMedium (0.23).
+        let mut apple_family = [
+            Properties {
+                style: Style::Normal,
+                weight: Weight(400.0),
+                stretch: Stretch::NORMAL,
+            },
+            Properties {
+                style: Style::Normal,
+                weight: Weight(530.0),
+                stretch: Stretch::NORMAL,
+            },
+            Properties {
+                style: Style::Normal,
+                weight: Weight(600.0),
+                stretch: Stretch::NORMAL,
+            },
+            Properties {
+                style: Style::Normal,
+                weight: Weight(700.0),
+                stretch: Stretch::NORMAL,
+            },
+        ];
+        super::normalize_apple_medium_weights(&mut apple_family);
+        assert_eq!(apple_family[1].weight, Weight::MEDIUM);
+        for (query_w, expected_ix) in [(400.0, 0), (500.0, 1), (600.0, 2), (700.0, 3)] {
+            let ix = font_kit::matching::find_best_match(
+                &apple_family,
+                &Properties {
+                    style: Style::Normal,
+                    weight: Weight(query_w),
+                    stretch: Stretch::NORMAL,
+                },
+            )
+            .unwrap();
+            assert_eq!(ix, expected_ix, "query weight {query_w}");
+        }
+
+        // Third-party family with Retina (450) and exact Medium (500): untouched.
+        let mut fira_like = [
+            Properties {
+                style: Style::Normal,
+                weight: Weight(400.0),
+                stretch: Stretch::NORMAL,
+            },
+            Properties {
+                style: Style::Normal,
+                weight: Weight(450.0),
+                stretch: Stretch::NORMAL,
+            },
+            Properties {
+                style: Style::Normal,
+                weight: Weight(500.0),
+                stretch: Stretch::NORMAL,
+            },
+            Properties {
+                style: Style::Normal,
+                weight: Weight(530.0),
+                stretch: Stretch::NORMAL,
+            },
+            Properties {
+                style: Style::Normal,
+                weight: Weight(700.0),
+                stretch: Stretch::NORMAL,
+            },
+        ];
+        super::normalize_apple_medium_weights(&mut fira_like);
+        assert_eq!(fira_like[1].weight, Weight(450.0));
+        assert_eq!(fira_like[2].weight, Weight(500.0));
+        assert_eq!(fira_like[3].weight, Weight(530.0));
+    }
+
+    #[test]
+    fn test_apple_medium_font_weight_matching() {
+        use gpui::{FontStyle, FontWeight};
+
+        let fonts = AppleTextSystem::new();
+        let resolve_ps = |family: &str, weight: FontWeight, style: FontStyle| -> Option<String> {
+            let mut f = font(family);
+            f.weight = weight;
+            f.style = style;
+            let id = fonts.font_id(&f).ok()?;
+            fonts.0.read().fonts[id.0].postscript_name()
+        };
+
+        // .SystemUIFont (SF Pro) must resolve Medium (500) to Medium, not Regular.
+        assert_eq!(
+            resolve_ps(".SystemUIFont", FontWeight::NORMAL, FontStyle::Normal).as_deref(),
+            Some(".SFNS-Regular")
+        );
+        assert_eq!(
+            resolve_ps(".SystemUIFont", FontWeight::MEDIUM, FontStyle::Normal).as_deref(),
+            Some(".SFNS-Medium")
+        );
+        assert_eq!(
+            resolve_ps(".SystemUIFont", FontWeight::MEDIUM, FontStyle::Italic).as_deref(),
+            Some(".SFNS-MediumItalic")
+        );
+        assert_eq!(
+            resolve_ps(".SystemUIFont", FontWeight::SEMIBOLD, FontStyle::Normal).as_deref(),
+            Some(".SFNS-Semibold")
+        );
+        assert_eq!(
+            resolve_ps(".SystemUIFont", FontWeight::BOLD, FontStyle::Normal).as_deref(),
+            Some(".SFNS-Bold")
+        );
+
+        // Verify CJK fallback from .SystemUIFont Medium (500) also upgrades to Medium.
+        let mut sys_med = font(".SystemUIFont");
+        sys_med.weight = FontWeight::MEDIUM;
+        let sys_med_id = fonts.font_id(&sys_med).unwrap();
+        let layout = fonts.layout_line(
+            "已Remote",
+            px(13.),
+            &[FontRun {
+                font_id: sys_med_id,
+                len: "已Remote".len(),
+            }],
+        );
+        let cjk_ps = fonts.0.read().fonts[layout.runs[0].font_id.0]
+            .postscript_name()
+            .unwrap_or_default();
+        assert!(
+            cjk_ps.contains("Medium"),
+            "expected Medium CJK fallback for .SystemUIFont 500, got {cjk_ps}"
+        );
+
+        // Helvetica Neue Medium (500) must match HelveticaNeue-Medium, not Regular.
+        assert_eq!(
+            resolve_ps("Helvetica Neue", FontWeight::NORMAL, FontStyle::Normal).as_deref(),
+            Some("HelveticaNeue")
+        );
+        assert_eq!(
+            resolve_ps("Helvetica Neue", FontWeight::MEDIUM, FontStyle::Normal).as_deref(),
+            Some("HelveticaNeue-Medium")
+        );
+        assert_eq!(
+            resolve_ps("Helvetica Neue", FontWeight::BOLD, FontStyle::Normal).as_deref(),
+            Some("HelveticaNeue-Bold")
+        );
+
+        // PingFang SC Medium (500) when available.
+        if let Some(regular) = resolve_ps("PingFang SC", FontWeight::NORMAL, FontStyle::Normal) {
+            assert_eq!(regular, "PingFangSC-Regular");
+            assert_eq!(
+                resolve_ps("PingFang SC", FontWeight::MEDIUM, FontStyle::Normal).as_deref(),
+                Some("PingFangSC-Medium")
+            );
+            assert_eq!(
+                resolve_ps("PingFang SC", FontWeight::SEMIBOLD, FontStyle::Normal).as_deref(),
+                Some("PingFangSC-Semibold")
+            );
+        }
+
+        // Fira Code (when installed): zero regression across 400, 450 Retina, 500 Medium, 700 Bold.
+        if let Some(regular) = resolve_ps("Fira Code", FontWeight::NORMAL, FontStyle::Normal) {
+            assert!(regular.ends_with("-Regular"), "400 -> {regular}");
+            let retina = resolve_ps("Fira Code", FontWeight(450.0), FontStyle::Normal).unwrap();
+            assert_eq!(retina, "FiraCode-Retina");
+            let medium = resolve_ps("Fira Code", FontWeight::MEDIUM, FontStyle::Normal).unwrap();
+            assert!(medium.ends_with("-Medium"), "500 -> {medium}");
+            let bold = resolve_ps("Fira Code", FontWeight::BOLD, FontStyle::Normal).unwrap();
+            assert!(bold.ends_with("-Bold"), "700 -> {bold}");
+        }
     }
 }
