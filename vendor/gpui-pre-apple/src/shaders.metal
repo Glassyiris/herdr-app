@@ -710,6 +710,45 @@ fragment float4 monochrome_sprite_fragment(
   return color;
 }
 
+// HERDR: Apple Silicon linear-light programmable blending for monochrome sprites
+// (glyphs and monochrome SVGs). Hardware blending is disabled for this pipeline,
+// so clipped and zero-alpha pixels must return `dst` untouched.
+#if !defined(HERDR_NO_PROGRAMMABLE_BLENDING)
+fragment float4 monochrome_sprite_fragment_linear(
+    MonochromeSpriteFragmentInput input [[stage_in]],
+    constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]],
+    float4 dst [[color(0)]]) {
+  if (any(input.clip_distance < float4(0.0))) {
+    return dst;
+  }
+
+  constexpr sampler atlas_texture_sampler(mag_filter::linear,
+                                          min_filter::linear);
+  float4 sample =
+      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+  float a = saturate(input.color.a * sample.a);
+  if (a <= 0.0) {
+    return dst;
+  }
+
+  float3 src_srgb = clamp(input.color.rgb, 0.0, 1.0);
+  if (a >= 1.0) {
+    return float4(src_srgb, 1.0);
+  }
+
+  float3 dst_srgb = dst.a > 0.0 ? clamp(dst.rgb / dst.a, 0.0, 1.0) : float3(0.0);
+  float3 src_lin = srgb_to_linear(src_srgb);
+  float3 dst_lin = srgb_to_linear(dst_srgb);
+  float out_a = saturate(a + dst.a * (1.0 - a));
+  float3 out_lin =
+      out_a > 0.0
+          ? clamp((src_lin * a + dst_lin * (dst.a * (1.0 - a))) / out_a, 0.0, 1.0)
+          : float3(0.0);
+  return float4(linear_to_srgb(out_lin) * out_a, out_a);
+}
+#endif
+
 struct PolychromeSpriteFragmentInput {
   float4 position [[position]];
   float2 tile_position;

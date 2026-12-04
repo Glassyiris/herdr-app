@@ -254,20 +254,6 @@ impl MetalRenderer {
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Result<Self> {
-        #[cfg(feature = "runtime_shaders")]
-        let library = device
-            .newLibraryWithSource_options_error(
-                &NSString::from_str(SHADERS_SOURCE_FILE),
-                Some(&objc2_metal::MTLCompileOptions::new()),
-            )
-            .context("building Metal library")?;
-        #[cfg(not(feature = "runtime_shaders"))]
-        let library = device
-            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
-                SHADERS_METALLIB,
-            ))
-            .context("loading Metal library")?;
-
         // Shared memory can be used only if CPU and GPU share the same memory space.
         // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
         // iOS does not support managed resources. Its simulator may report a
@@ -276,6 +262,31 @@ impl MetalRenderer {
         // Only Apple GPUs can create shared-storage textures on macOS.
         // https://developer.apple.com/documentation/metal/mtlgpufamily
         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
+
+        #[cfg(feature = "runtime_shaders")]
+        let library = {
+            // HERDR: omit the [[color(0)]] linear-blending shader when compiling at runtime
+            // on non-Apple GPUs (e.g. Intel/AMD Macs) where programmable blending is unsupported.
+            let source = if is_apple_gpu {
+                std::borrow::Cow::Borrowed(SHADERS_SOURCE_FILE)
+            } else {
+                std::borrow::Cow::Owned(format!(
+                    "#define HERDR_NO_PROGRAMMABLE_BLENDING 1\n{SHADERS_SOURCE_FILE}"
+                ))
+            };
+            device
+                .newLibraryWithSource_options_error(
+                    &NSString::from_str(&source),
+                    Some(&objc2_metal::MTLCompileOptions::new()),
+                )
+                .context("building Metal library")?
+        };
+        #[cfg(not(feature = "runtime_shaders"))]
+        let library = device
+            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
+                SHADERS_METALLIB,
+            ))
+            .context("loading Metal library")?;
 
         let path_tiles_pipeline_state = build_pipeline_state(
             &device,
@@ -322,15 +333,46 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             true,
         )?;
-        let monochrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "monochrome_sprites",
-            "monochrome_sprite_vertex",
-            "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
+        // HERDR: on Apple GPUs, blend monochrome sprites (glyphs and monochrome SVGs) in
+        // linear light via tile programmable blending ([[color(0)]]) with hardware blending off.
+        // Fall back to fixed-function sRGB blending on non-Apple GPUs or if pipeline creation fails.
+        let monochrome_sprites_pipeline_state = if is_apple_gpu {
+            match build_pipeline_state(
+                &device,
+                &library,
+                "monochrome_sprites_linear",
+                "monochrome_sprite_vertex",
+                "monochrome_sprite_fragment_linear",
+                MTLPixelFormat::BGRA8Unorm,
+                false,
+            ) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    log::warn!(
+                        "failed to build linear monochrome sprite pipeline; falling back to sRGB blending: {error:#}"
+                    );
+                    build_pipeline_state(
+                        &device,
+                        &library,
+                        "monochrome_sprites",
+                        "monochrome_sprite_vertex",
+                        "monochrome_sprite_fragment",
+                        MTLPixelFormat::BGRA8Unorm,
+                        true,
+                    )?
+                }
+            }
+        } else {
+            build_pipeline_state(
+                &device,
+                &library,
+                "monochrome_sprites",
+                "monochrome_sprite_vertex",
+                "monochrome_sprite_fragment",
+                MTLPixelFormat::BGRA8Unorm,
+                true,
+            )?
+        };
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
             &library,
