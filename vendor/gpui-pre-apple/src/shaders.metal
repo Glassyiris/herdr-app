@@ -710,9 +710,11 @@ fragment float4 monochrome_sprite_fragment(
   return color;
 }
 
-// HERDR: Apple Silicon linear-light programmable blending for monochrome sprites
-// (glyphs and monochrome SVGs). Hardware blending is disabled for this pipeline,
-// so clipped and zero-alpha pixels must return `dst` untouched.
+// HERDR: Apple Silicon perceptual gamma-1.8 programmable blending for monochrome
+// sprites (glyphs and monochrome SVGs), calibrated to macOS CoreText perceptual
+// gamma (~1.8) instead of pure 2.2 to preserve edge density without CG dilation.
+// Hardware blending is disabled for this pipeline, so clipped and zero-alpha
+// pixels must return `dst` untouched.
 #if !defined(HERDR_NO_PROGRAMMABLE_BLENDING)
 fragment float4 monochrome_sprite_fragment_linear(
     MonochromeSpriteFragmentInput input [[stage_in]],
@@ -737,15 +739,17 @@ fragment float4 monochrome_sprite_fragment_linear(
     return float4(src_srgb, 1.0);
   }
 
+  constexpr float TEXT_BLEND_GAMMA = 1.8f;
   float3 dst_srgb = dst.a > 0.0 ? clamp(dst.rgb / dst.a, 0.0, 1.0) : float3(0.0);
-  float3 src_lin = srgb_to_linear(src_srgb);
-  float3 dst_lin = srgb_to_linear(dst_srgb);
+  float3 src_lin = pow(max(src_srgb, float3(0.0)), float3(TEXT_BLEND_GAMMA));
+  float3 dst_lin = pow(max(dst_srgb, float3(0.0)), float3(TEXT_BLEND_GAMMA));
   float out_a = saturate(a + dst.a * (1.0 - a));
   float3 out_lin =
       out_a > 0.0
           ? clamp((src_lin * a + dst_lin * (dst.a * (1.0 - a))) / out_a, 0.0, 1.0)
           : float3(0.0);
-  return float4(linear_to_srgb(out_lin) * out_a, out_a);
+  float3 out_srgb = pow(max(out_lin, float3(0.0)), float3(1.0f / TEXT_BLEND_GAMMA));
+  return float4(out_srgb * out_a, out_a);
 }
 #endif
 
