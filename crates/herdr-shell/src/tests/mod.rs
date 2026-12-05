@@ -16,6 +16,7 @@ mod process;
 mod reload_tasks;
 mod render;
 mod snapshot;
+mod sprite;
 mod standard_runtime;
 mod structure;
 mod template;
