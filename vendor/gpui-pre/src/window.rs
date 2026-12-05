@@ -135,6 +135,7 @@ struct WindowInvalidatorInner {
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
     pub platform_waker: Option<Rc<dyn Fn()>>,
+    scene_wake: Option<SceneWake>,
 }
 
 /// Per-frame invalidation bookkeeping, drained at draw time and emitted to the
@@ -167,6 +168,7 @@ impl WindowInvalidator {
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
                 platform_waker: None,
+                scene_wake: None,
             })),
         }
     }
@@ -180,6 +182,7 @@ impl WindowInvalidator {
             let dirty_at = Self::record_frame_dirty(&mut inner);
             let became_dirty = !inner.dirty;
             inner.dirty = true;
+            inner.scene_wake = None;
             let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
             #[cfg(feature = "profiler")]
             let window_id = inner.window_id;
@@ -208,6 +211,7 @@ impl WindowInvalidator {
         inner.dirty = dirty;
         if dirty {
             inner.update_count += 1;
+            inner.scene_wake = None;
         }
         #[cfg(feature = "profiler")]
         let dirty_at = dirty.then(|| Self::record_frame_dirty(&mut inner));
@@ -227,6 +231,7 @@ impl WindowInvalidator {
     pub fn set_platform_waker(&self, waker: Option<Rc<dyn Fn()>>) {
         let mut inner = self.inner.borrow_mut();
         inner.platform_waker = waker;
+        inner.scene_wake = None;
         let waker = inner.dirty.then(|| inner.platform_waker.clone()).flatten();
         drop(inner);
         if let Some(waker) = waker {
@@ -238,7 +243,10 @@ impl WindowInvalidator {
     /// delivered even if the platform stops requesting frames for idle
     /// windows. No-op on platforms without a frame waker.
     pub fn wake_platform(&self) {
-        let waker = self.inner.borrow().platform_waker.clone();
+        let mut inner = self.inner.borrow_mut();
+        inner.scene_wake = None;
+        let waker = inner.platform_waker.clone();
+        drop(inner);
         if let Some(waker) = waker {
             waker();
         }
@@ -1369,7 +1377,18 @@ struct FramePacer {
     last_frame: Option<Instant>,
 }
 
+struct SceneWake {
+    at: Instant,
+    _task: Task<()>,
+}
+
 impl FramePacer {
+    // HERDR: both the throttled tick and the post-present rearm use the same cadence.
+    fn scene_deadline(&self, scene: Option<Duration>, policy: Option<Duration>) -> Option<Instant> {
+        let interval = scene.filter(|interval| !interval.is_zero())?;
+        Some(self.last_frame? + interval.max(policy.unwrap_or_default()).saturating_sub(FRAME_INTERVAL_TOLERANCE))
+    }
+
     fn should_defer(&mut self, now: Instant, minimum_interval: Option<Duration>) -> bool {
         if let Some(interval) = minimum_interval
             && let Some(last_frame) = self.last_frame
@@ -1997,34 +2016,29 @@ impl Window {
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
                 let should_throttle = !request_frame_options.require_presentation;
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let inactive_without_high_rate_input = should_throttle && !active.get() && !high_rate_input;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
-                let min_frame_interval = minimum_frame_interval(
-                    should_throttle,
-                    inactive_without_high_rate_input,
-                    inactive_frame_interval,
-                    low_power_frame_interval,
-                    thermal_frame_interval,
-                    thermal_state,
-                    power_mode,
+                let policy = |throttle, inactive| minimum_frame_interval(
+                    throttle, inactive, inactive_frame_interval, low_power_frame_interval,
+                    thermal_frame_interval, thermal_state, power_mode,
                 );
+                let policy_interval = policy(should_throttle, inactive_without_high_rate_input);
                 let animation_frame_interval = scene_animation_interval
                     .get()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
-                let min_frame_interval = min_frame_interval.max(animation_frame_interval);
+                let min_frame_interval = policy_interval.max(animation_frame_interval);
 
-                let now = Instant::now();
+                let now = cx.background_executor().now();
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
                 if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
-                    // Deferred by throttling: ask demand-driven platforms to retry.
+                    let deadline = frame_pacer.scene_deadline(animation_frame_interval, policy_interval);
                     handle
-                        .update(&mut cx, |_, window, _| {
-                            window.platform_window.schedule_frame();
+                        .update(&mut cx, |_, window, cx| {
+                            window.rearm_frame(deadline, cx);
                         })
                         .with_context(|| {
                             format!(
@@ -2033,9 +2047,6 @@ impl Window {
                             )
                         })
                         .log_err();
-                    // The demand is still unserved; platforms that stop
-                    // requesting frames for idle windows need a wakeup to retry.
-                    invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_frame_skipped(
                         window_id,
@@ -2120,12 +2131,20 @@ impl Window {
                 }
 
                 handle
-                    .update(&mut cx, |_, window, _| {
-                        if window.invalidator.is_dirty()
-                            || !window.next_frame_callbacks.borrow().is_empty()
-                            || window.scene_animation_interval.get().is_some()
-                        {
-                            window.platform_window.schedule_frame();
+                    .update(&mut cx, |_, window, cx| {
+                        let scene = window.scene_animation_interval.get();
+                        let pending = window.invalidator.is_dirty() || !window.next_frame_callbacks.borrow().is_empty();
+                        if pending || scene.is_some() {
+                            // Only *remaining* demand matters here: a forced/input frame may
+                            // have just drawn a different set of animations and served its demand.
+                            let deadline = if pending || high_rate_input || window.needs_present.get() {
+                                None
+                            } else {
+                                frame_pacer.scene_deadline(scene, policy(true, !window.active.get()))
+                            };
+                            window.rearm_frame(deadline, cx);
+                        } else {
+                            window.invalidator.inner.borrow_mut().scene_wake = None;
                         }
                     })
                     .with_context(|| {
@@ -2136,17 +2155,6 @@ impl Window {
                     })
                     .log_err();
 
-                // Platforms that stop requesting frames for idle windows only
-                // deliver another request after a wakeup. If demand remains
-                // after this frame (the window was re-invalidated mid-draw, or
-                // animations scheduled next-frame callbacks), re-arm the frame
-                // source explicitly.
-                if invalidator.is_dirty()
-                    || !next_frame_callbacks.borrow().is_empty()
-                    || scene_animation_interval.get().is_some()
-                {
-                    invalidator.wake_platform();
-                }
                 #[cfg(feature = "profiler")]
                 if !should_draw {
                     profiler::journal::record_frame_skipped(
@@ -2583,7 +2591,44 @@ impl ContentMask<Pixels> {
     }
 }
 
+impl Drop for Window {
+    fn drop(&mut self) {
+        // The frame callback/invalidator can outlive the window (e.g. a retained TestWindow).
+        self.invalidator.inner.borrow_mut().scene_wake = None;
+    }
+}
+
 impl Window {
+    // HERDR: only a demand-driven source can park until this deadline. A callback
+    // without a frame waker (e.g. Wayland) must keep its normal scheduling protocol.
+    fn rearm_frame(&self, deadline: Option<Instant>, cx: &App) {
+        let mut demand = self.invalidator.inner.borrow_mut();
+        if let Some(at) = deadline && demand.platform_waker.is_some() {
+            if demand.scene_wake.as_ref().is_some_and(|wake| wake.at == at) {
+                return;
+            }
+            let executor = cx.background_executor();
+            let wait = executor.timer(at.saturating_duration_since(executor.now()));
+            // Replacing or dropping the window-owned task cancels the old deadline.
+            // The future holds only the window handle and a weak app context.
+            let task = self.spawn(cx, async move |cx| {
+                wait.await;
+                let _ = cx.update(|window, _| {
+                    window.invalidator.inner.borrow_mut().scene_wake = None;
+                    if window.scene_animation_interval.get().is_some_and(|i| !i.is_zero()) {
+                        window.platform_window.schedule_frame();
+                        window.invalidator.wake_platform();
+                    }
+                });
+            });
+            demand.scene_wake = Some(SceneWake { at, _task: task });
+        } else {
+            drop(demand);
+            self.platform_window.schedule_frame();
+            self.invalidator.wake_platform();
+        }
+    }
+
     fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.
@@ -4106,6 +4151,8 @@ impl Window {
         if self.focus != focus_before_listeners {
             self.refresh();
         }
+        // A fresh draw supersedes any presentation deadline for the previous scene.
+        self.invalidator.inner.borrow_mut().scene_wake = None;
         self.needs_present.set(true);
 
         #[cfg(feature = "profiler")]
@@ -9319,6 +9366,186 @@ mod tests {
                 assert_eq!(window.insets(), crate::WindowInsets::default());
             })
             .unwrap();
+    }
+
+    #[cfg(feature = "profiler")]
+    mod scene_only_tests {
+        use super::*;
+        use crate::{PowerMode, TimedTransformation, Transformation, WindowHandle, red, svg};
+
+        struct Icons(Vec<f32>);
+
+        impl Render for Icons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(self.0.iter().map(|&fps| {
+                    svg().size(px(16.)).text_color(red())
+                        .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="8" height="16"/></svg>"#)
+                        .with_timed_transformation(TimedTransformation::rotation(
+                            Duration::from_secs(1), Transformation::default(),
+                        ).with_max_fps(fps))
+                }))
+            }
+        }
+
+        fn open(cx: &mut TestAppContext, fps: &[f32]) -> WindowHandle<Icons> {
+            // Effect flushing in test mode draws dirty windows outside the platform callback.
+            cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+            let handle = cx.add_window(|_, _| Icons(fps.to_vec()));
+            handle.update(cx, |_, window, _| window.active.set(true)).unwrap();
+            handle
+        }
+
+        fn advance(cx: &TestAppContext, ms: u64) {
+            cx.dispatcher.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.dispatcher.run_until_parked();
+        }
+
+        fn draws(handle: WindowHandle<Icons>, cx: &mut TestAppContext) -> u64 {
+            handle.update(cx, |_, w, _| w.frame_duration_snapshot().draw_duration_histogram.len()).unwrap()
+        }
+
+        #[gpui::test]
+        fn scene_only_15fps_parks_until_one_wake_without_draw(cx: &mut TestAppContext) {
+            let handle = open(cx, &[15.]);
+            let platform = cx.test_window(handle.into());
+            let wakes = platform.frame_wake_count();
+            assert!(platform.simulate_scheduled_frame(), "initial present");
+            assert_eq!(platform.frame_wake_count(), wakes, "present must not immediately wake a capped scene");
+            let before = draws(handle, cx);
+            assert!(before > 0);
+            assert!(platform.simulate_scheduled_frame(), "last callback from the present");
+            assert!(!platform.frame_scheduled(), "the source can now park");
+            for _ in 0..4 {
+                advance(cx, 15);
+                platform.simulate_frame_request(Default::default());
+                assert!(!platform.frame_scheduled());
+                assert_eq!(platform.frame_wake_count(), wakes);
+            }
+            advance(cx, 5);
+            assert_eq!(platform.frame_wake_count(), wakes);
+            advance(cx, 1); // 66 ms, inside the existing 1 ms tolerance
+            assert_eq!(platform.frame_wake_count(), wakes + 1);
+            assert!(platform.simulate_scheduled_frame());
+            assert_eq!(draws(handle, cx), before);
+            handle.update(cx, |_, w, _| {
+                assert!(!w.invalidator.is_dirty());
+                let rotation = w.rendered_frame.scene.monochrome_sprites[0].transformation.rotation_scale;
+                assert!((rotation[1][0] - (0.066 * std::f32::consts::TAU).sin()).abs() < 1e-4);
+            }).unwrap();
+        }
+
+        #[gpui::test]
+        fn scene_only_demand_is_preempted_without_waiting_for_its_period(cx: &mut TestAppContext) {
+            for kind in ["dirty", "callback", "force", "mandatory", "present", "input"] {
+                let handle = open(cx, &[15.]);
+                let platform = cx.test_window(handle.into());
+                platform.simulate_scheduled_frame();
+                platform.simulate_scheduled_frame();
+                let before = draws(handle, cx);
+                let wakes = platform.frame_wake_count();
+                let callback = Rc::new(Cell::new(false));
+                advance(cx, 20);
+                handle.update(cx, |_, w, _| match kind {
+                    "dirty" => w.refresh(),
+                    "callback" => { let flag = callback.clone(); w.on_next_frame(move |_, _| flag.set(true)); }
+                    "present" => w.needs_present.set(true),
+                    "input" => { for _ in 0..8 { w.input_rate_tracker.borrow_mut().record_input(); } }
+                    _ => {}
+                }).unwrap();
+                if matches!(kind, "dirty" | "callback") {
+                    assert!(platform.frame_wake_count() > wakes, "{kind} wakes immediately");
+                    assert!(platform.frame_scheduled());
+                }
+                platform.simulate_frame_request(RequestFrameOptions {
+                    force_render: kind == "force", require_presentation: kind == "mandatory", ..Default::default()
+                });
+                assert_eq!(draws(handle, cx), before + u64::from(matches!(kind, "dirty" | "force")), "{kind}");
+                assert_eq!(callback.get(), kind == "callback");
+                handle.update(cx, |_, w, _| {
+                    assert!(!w.needs_present.get());
+                    assert!(w.rendered_frame.scene.monochrome_sprites[0].transformation.rotation_scale[1][0] > 0.1, "{kind} presented immediately");
+                }).unwrap();
+                let after = platform.frame_wake_count();
+                advance(cx, 46); // old 15 fps deadline, not the replacement's
+                assert_eq!(platform.frame_wake_count(), after, "stale timer after {kind}");
+                handle.update(cx, |_, w, _| w.remove_window()).unwrap();
+            }
+        }
+
+        #[gpui::test]
+        fn scene_only_removal_and_window_close_cancel_pending_wake(cx: &mut TestAppContext) {
+            for close in [false, true] {
+                let handle = open(cx, &[15.]);
+                let platform = cx.test_window(handle.into());
+                platform.simulate_scheduled_frame();
+                platform.simulate_scheduled_frame();
+                advance(cx, 10);
+                if close {
+                    handle.update(cx, |_, w, _| w.remove_window()).unwrap();
+                } else {
+                    handle.update(cx, |v, _, cx| { v.0.clear(); cx.notify(); }).unwrap();
+                    platform.simulate_frame_request(Default::default());
+                    assert!(handle.update(cx, |_, w, _| w.scene_animation_interval.get().is_none()).unwrap());
+                }
+                let after = platform.frame_wake_count();
+                advance(cx, 250);
+                assert_eq!(platform.frame_wake_count(), after);
+            }
+        }
+
+        #[gpui::test]
+        fn scene_only_replaces_deadlines_and_respects_power_caps(cx: &mut TestAppContext) {
+            let handle = open(cx, &[10., 20.]);
+            let platform = cx.test_window(handle.into());
+            platform.simulate_scheduled_frame();
+            platform.simulate_scheduled_frame();
+            let wakes = platform.frame_wake_count();
+            assert_eq!(handle.update(cx, |_, w, _| w.scene_animation_interval.get()).unwrap(), Some(Duration::from_millis(50)));
+            advance(cx, 48);
+            assert_eq!(platform.frame_wake_count(), wakes);
+            advance(cx, 1);
+            assert_eq!(platform.frame_wake_count(), wakes + 1);
+            platform.simulate_scheduled_frame();
+            // A new, slower scene must not inherit the previous 20 fps wake.
+            handle.update(cx, |v, _, cx| { v.0 = vec![5.]; cx.notify(); }).unwrap();
+            platform.simulate_frame_request(Default::default());
+            let after = platform.frame_wake_count();
+            advance(cx, 100);
+            assert_eq!(platform.frame_wake_count(), after);
+            advance(cx, 100);
+            assert_eq!(platform.frame_wake_count(), after + 1);
+
+            // The deadline observed at the callback must also honor the stricter of the
+            // inactive, low-power and thermal caps, not just the fastest scene animation.
+            let (slow, fast) = (Duration::from_millis(250), Duration::from_millis(50));
+            let start = cx.executor().now();
+            for (inactive, power, thermal) in [
+                (true, PowerMode::Balanced, ThermalState::Nominal),
+                (false, PowerMode::LowPower, ThermalState::Nominal),
+                (false, PowerMode::Balanced, ThermalState::Serious),
+            ] {
+                let limit = super::super::minimum_frame_interval(true, inactive, Some(slow), Some(slow), Some(slow), thermal, power);
+                let mut pacer = super::super::FramePacer::default();
+                assert!(!pacer.should_defer(start, limit.max(Some(fast))));
+                assert!(pacer.should_defer(start + fast, limit.max(Some(fast))));
+                assert!(!pacer.should_defer(start + slow, limit.max(Some(fast))));
+            }
+        }
+
+        #[gpui::test]
+        fn scene_only_without_a_waker_retries_via_schedule_frame(cx: &mut TestAppContext) {
+            let handle = open(cx, &[15.]);
+            handle.update(cx, |_, w, _| w.invalidator.set_platform_waker(None)).unwrap();
+            let platform = cx.test_window(handle.into());
+            platform.simulate_scheduled_frame();
+            assert!(platform.simulate_scheduled_frame());
+            assert!(platform.frame_scheduled(), "a deferred callback must rearm a source with no waker");
+            let wakes = platform.frame_wake_count();
+            advance(cx, 70);
+            assert_eq!(platform.frame_wake_count(), wakes);
+            assert!(platform.simulate_scheduled_frame());
+        }
     }
 
     #[test]
