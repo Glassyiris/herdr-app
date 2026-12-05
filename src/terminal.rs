@@ -2324,6 +2324,7 @@ fn paint_cell_text(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetric
 
 /// One undecorated, single-color terminal segment. The shaped positions already
 /// include fallback fonts, bidi placement and ligature/combining-cluster offsets.
+/// Paint inside a `window.paint_layer` so all glyphs share one bounds-tree insertion.
 fn paint_row_text(line: &ShapedLine, cell: Point<Pixels>, color: Hsla, metrics: CellMetrics, window: &mut Window) {
     let origin = text_origin(line, cell, metrics);
     let baseline = (metrics.size.height - line.ascent - line.descent) / 2.0 + line.ascent;
@@ -3048,16 +3049,29 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             }
         }
     }
-    for (y, (_, ops, _)) in painted.iter().enumerate() {
-        for op in ops {
-            match op {
-                RowOp::Bg { .. } => {}
-                RowOp::Sprite { x, text, color } => crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window),
-                RowOp::Icon { x, offset, font, glyph, size, color } => {
-                    let _ = window.paint_glyph(at(*x, y) + *offset, *font, *glyph, *size, *color);
+    // A layer per grid, not per run or glyph. GPUI sorts a layer by primitive kind,
+    // so decoration quads that must cover glyphs belong in the following layer.
+    let mut has_decorations = false;
+    window.paint_layer(|window| {
+        for (y, (_, ops, _)) in painted.iter().enumerate() {
+            for op in ops {
+                match op {
+                    RowOp::Bg { .. } => {}
+                    RowOp::Sprite { x, text, color } => crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window),
+                    RowOp::Icon { x, offset, font, glyph, size, color } => {
+                        let _ = window.paint_glyph(at(*x, y) + *offset, *font, *glyph, *size, *color);
+                    }
+                    RowOp::Text { x, color, line } => paint_row_text(line, at(*x, y), *color, metrics, window),
+                    RowOp::Decoration { .. } => has_decorations = true,
                 }
-                RowOp::Text { x, color, line } => paint_row_text(line, at(*x, y), *color, metrics, window),
-                RowOp::Decoration { from, to, underline, strike } => {
+            }
+        }
+    });
+    if has_decorations {
+        window.paint_layer(|window| {
+            for (y, (_, ops, _)) in painted.iter().enumerate() {
+                for op in ops {
+                    let RowOp::Decoration { from, to, underline, strike } = op else { continue };
                     let width = cell.width * (to - from) as f32;
                     let line = |offset: Pixels, thickness: Pixels| snap_box(Bounds::new(at(*from, y) + point(px(0.0), offset), size(width, thickness)));
                     let (top, thick) = (metrics.underline, metrics.underline_thickness);
@@ -3104,7 +3118,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
                     }
                 }
             }
-        }
+        });
     }
     {
         let mut g = grid.borrow_mut();
@@ -4981,6 +4995,72 @@ mod tests {
         assert_eq!(sample(&overlays, 0, 2), sample(&base, 10, 2), "IME background covers the cursor");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn paint_grid_mixed_layers_batch_overhanging_glyphs_below_decorations() {
+        use super::*;
+        use std::borrow::Cow;
+
+        // Noop shapes one glyph per ASCII letter but emits no ink. Supply a solid
+        // overhanging bitmap: adjacent glyphs overlap even on a machine with no fonts.
+        struct OverhangingGlyphs;
+        impl PlatformTextSystem for OverhangingGlyphs {
+            fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> { NoopTextSystem.add_fonts(fonts) }
+            fn all_font_names(&self) -> Vec<String> { NoopTextSystem.all_font_names() }
+            fn font_id(&self, f: &Font) -> anyhow::Result<FontId> { NoopTextSystem.font_id(f) }
+            fn font_metrics(&self, f: FontId) -> FontMetrics { NoopTextSystem.font_metrics(f) }
+            fn typographic_bounds(&self, f: FontId, g: GlyphId) -> anyhow::Result<Bounds<f32>> { NoopTextSystem.typographic_bounds(f, g) }
+            fn advance(&self, f: FontId, g: GlyphId) -> anyhow::Result<Size<f32>> { NoopTextSystem.advance(f, g) }
+            fn glyph_for_char(&self, f: FontId, c: char) -> Option<GlyphId> { NoopTextSystem.glyph_for_char(f, c) }
+            fn layout_line(&self, s: &str, px: Pixels, runs: &[FontRun]) -> LineLayout { NoopTextSystem.layout_line(s, px, runs) }
+            fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode { TextRenderingMode::Grayscale }
+            fn glyph_raster_bounds(&self, p: &RenderGlyphParams) -> anyhow::Result<Bounds<DevicePixels>> {
+                let dev = |n: f32| DevicePixels((n * p.scale_factor).round() as i32);
+                Ok(Bounds::new(point(dev(0.), dev(-12.)), size(dev(14.), dev(24.))))
+            }
+            fn rasterize_glyph(&self, _: &RenderGlyphParams, b: Bounds<DevicePixels>) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+                Ok((b.size, vec![255; (b.size.width.0 * b.size.height.0) as usize]))
+            }
+        }
+
+        struct CheckOrder(Box<dyn PlatformHeadlessRenderer>);
+        impl PlatformHeadlessRenderer for CheckOrder {
+            fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> { self.0.sprite_atlas() }
+            fn render_scene(&mut self, s: &Scene, sz: Size<DevicePixels>) -> anyhow::Result<()> { self.0.render_scene(s, sz) }
+            fn render_scene_to_image(&mut self, s: &Scene, sz: Size<DevicePixels>) -> anyhow::Result<image::RgbaImage> {
+                let glyphs = &s.monochrome_sprites;
+                assert_eq!(glyphs.len(), 16, "eight visible glyphs on each of two rows");
+                let order = glyphs[0].order;
+                assert!(glyphs.iter().all(|g| g.order == order), "overlapping glyphs across rows must share one draw order");
+                let underline = s.quads.iter().find(|q| q.background == rgb(0xff0000).into()).expect("red underline");
+                let p = underline.bounds.center();
+                assert!(glyphs.iter().any(|g| g.bounds.contains(&p)), "underline sample must cross ink");
+                assert!(underline.order > order, "decoration must paint above cell glyphs");
+                let image = self.0.render_scene_to_image(s, sz)?;
+                assert_eq!(image.get_pixel(p.x.0 as u32, p.y.0 as u32).0, [255, 0, 0, 255], "underline covers green ink");
+                Ok(image)
+            }
+        }
+        let mut cx = HeadlessAppContext::with_platform(Arc::new(OverhangingGlyphs), Arc::new(()), || {
+            Ok(gpui_platform::current_headless_renderer()?.map(|r| Box::new(CheckOrder(r)) as Box<dyn PlatformHeadlessRenderer>))
+        });
+        struct GridView(Rc<RefCell<Grid>>);
+        impl Render for GridView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let grid = self.0.clone();
+                canvas(|_, _, _| (), move |b, _, w, cx| paint_grid(b, &grid, true, None, w, cx)).size_full()
+            }
+        }
+        let h = cx.open_window(size(px(160.), px(100.)), |w, cx| {
+            let term = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (10, 2), cx));
+            let grid = term.read(cx).grid.clone();
+            grid.borrow_mut().fit(10, 2, size(px(8.), px(20.)), w.scale_factor());
+            grid.borrow_mut().vt.write(b"\x1b[?25l\x1b[38;2;0;255;0;4;58;2;255;0;0mXXXXXXXX\x1b[24m\r\nXXXXXXXX");
+            cx.new(|_| GridView(grid))
+        }).unwrap();
+        h.render_current_to_image(&mut cx).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn paint_grid_shaped_text_matches_gpui_pixels_at_a_clip_edge() {
@@ -5005,7 +5085,7 @@ mod tests {
                         for op in row_ops(&vt.frame().rows[0], metrics.size, None, w) {
                             if let RowOp::Text { x, color, line } = op {
                                 let at = b.origin + point(metrics.size.width * x as f32 + px(0.25), px(2.));
-                                if direct { paint_row_text(&line, at, color, metrics, w); }
+                                if direct { w.paint_layer(|w| paint_row_text(&line, at, color, metrics, w)); }
                                 else { paint_cell_text(&line, at, metrics, w, cx); }
                             }
                         }
