@@ -58,7 +58,7 @@ use std::{
     cell::Cell,
     cell::RefCell,
     rc::{Rc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // Failures raised by registered components while a subtree is being built.
@@ -137,6 +137,8 @@ use gpui_base::{
 
 mod components;
 mod text_view;
+#[cfg(test)]
+mod loop_clock_tests;
 
 use crate::{
     capability::is_openable_url,
@@ -3268,15 +3270,68 @@ struct Loop {
     easing: String,
 }
 
-/// One clock for every view, so spinners in different mods turn together.
-fn loop_clock_ms() -> f64 {
-    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+/// Loop phases and pending wakes belong to one App, including in deterministic tests.
+struct LoopClock {
+    epoch: Instant,
+    pending: std::collections::HashMap<gpui::EntityId, (Instant, gpui::WeakEntity<LoopOwner>)>,
+    timer: Option<(Instant, gpui::Task<()>)>,
 }
 
-thread_local! {
-    static LOOP_WAKES: RefCell<std::collections::HashMap<gpui::EntityId, std::time::Instant>> =
-        RefCell::new(std::collections::HashMap::new());
+impl gpui::Global for LoopClock {}
+
+impl LoopClock {
+    fn epoch(cx: &mut App, now: Instant) -> Instant {
+        if let Some(clock) = cx.try_global::<Self>() { return clock.epoch; }
+        cx.set_global(Self { epoch: now, pending: Default::default(), timer: None });
+        now
+    }
+
+    fn request(&mut self, view: gpui::EntityId, owner: gpui::WeakEntity<LoopOwner>, at: Instant, cx: &App) {
+        self.pending.entry(view).and_modify(|(due, current)| {
+            *due = (*due).min(at);
+            if current.entity_id() != owner.entity_id() { *current = owner.clone(); }
+        }).or_insert((at, owner));
+        if self.timer.as_ref().is_none_or(|(due, _)| at < *due) {
+            self.arm(Some(at), cx);
+        }
+    }
+
+    fn cancel(&mut self, view: gpui::EntityId, owner: gpui::EntityId, cx: &App) {
+        if self.pending.get(&view).is_some_and(|(_, current)| current.entity_id() == owner)
+            && let Some((at, _)) = self.pending.remove(&view)
+            && self.timer.as_ref().is_some_and(|(due, _)| *due == at)
+        {
+            self.arm(self.next_deadline(), cx);
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending.values().map(|(due, _)| *due).min()
+    }
+
+    fn arm(&mut self, deadline: Option<Instant>, cx: &App) {
+        use gpui::BorrowAppContext as _;
+        if self.timer.as_ref().map(|(at, _)| *at) == deadline { return; }
+        // Dropping the previous task cancels its wait, including when the last view leaves.
+        self.timer = deadline.map(|at| {
+            let wait = cx.background_executor().timer(at.saturating_duration_since(cx.background_executor().now()));
+            let task = cx.spawn(async move |cx| {
+                wait.await;
+                cx.update(|cx| cx.update_global::<Self, _>(|clock, cx| {
+                    clock.timer.take();
+                    let now = cx.background_executor().now();
+                    clock.pending.retain(|view, (due, owner)| {
+                        if !owner.is_upgradable() { return false; }
+                        if *due > now { return true; }
+                        wake_view_now(*view, cx);
+                        false
+                    });
+                    clock.arm(clock.next_deadline(), cx);
+                }));
+            });
+            (at, task)
+        });
+    }
 }
 
 const SPRITE_FPS: f32 = 15.0;
@@ -3303,53 +3358,40 @@ fn wake_view_now(view: gpui::EntityId, cx: &mut App) {
     cx.notify(view);
 }
 
-/// Draws the view being rendered again after `delay`, once, however many of
-/// its elements ask.
-fn wake_view_after(delay: Duration, window: &Window, cx: &mut App) {
-    if checking() {
-        return;
-    }
+/// GPUI retains this token with the rendered view (including cached replay). When its
+/// last painted copy goes away, withdraw the request without retaining the view itself.
+struct LoopOwner;
+
+fn wake_view_at(at: Instant, window: &mut Window, cx: &mut App) {
+    use gpui::BorrowAppContext as _;
+    if checking() { return; }
     let view = window.current_view();
-    let now = std::time::Instant::now();
-    let at = now + delay;
-    let schedule = LOOP_WAKES.with(|wakes| {
-        let mut wakes = wakes.borrow_mut();
-        match wakes.get(&view) {
-            Some(pending) if *pending > now && *pending <= at => false,
-            _ => {
-                wakes.insert(view, at);
-                true
-            }
-        }
+    let owner = window.use_keyed_state(("shell-loop-clock", view), cx, |_, cx| {
+        let id = cx.entity_id();
+        cx.on_release(move |_: &mut LoopOwner, cx| {
+            cx.update_global::<LoopClock, _>(|clock, cx| clock.cancel(view, id, cx));
+        }).detach();
+        LoopOwner
     });
-    if !schedule {
-        return;
-    }
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(delay).await;
-        LOOP_WAKES.with(|wakes| {
-            let mut wakes = wakes.borrow_mut();
-            if wakes.get(&view) == Some(&at) {
-                wakes.remove(&view);
-            }
-        });
-        cx.update(|cx| wake_view_now(view, cx));
-    })
-    .detach();
+    cx.update_global::<LoopClock, _>(|clock, cx| clock.request(view, owner.downgrade(), at, cx));
 }
 
 /// Applies `loop`s to the refinement; with `frames`, returns the frames and
 /// which one shows now.
-fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, window: &Window, cx: &mut App) -> Option<(usize, &'a [String])> {
+fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, window: &mut Window, cx: &mut App) -> Option<(usize, &'a [String])> {
     if behavior.frames.is_none() && behavior.loops.is_empty() {
         return None;
     }
-    let now = loop_clock_ms();
-    let mut next = f64::INFINITY;
+    let sampled = cx.background_executor().now();
+    let epoch = if checking() { sampled } else { LoopClock::epoch(cx, sampled) };
+    let elapsed = (sampled - epoch).as_nanos();
+    let now = (sampled - epoch).as_secs_f64() * 1000.0;
+    // Integer deadlines prevent rounding a nearly-due tick back onto the current tick.
+    let mut next = Duration::MAX;
     let text = behavior.frames.as_ref().map(|(ms, list)| {
-        let step = (now / ms).floor();
-        next = next.min((step + 1.0) * ms - now);
-        ((step as usize) % list.len(), list.as_slice())
+        let period = Duration::from_secs_f64(ms / 1000.0).as_nanos();
+        next = Duration::from_nanos((period - elapsed % period) as u64);
+        (((elapsed / period) % list.len() as u128) as usize, list.as_slice())
     });
     for l in &behavior.loops {
         let phase = (now % l.period) / l.period;
@@ -3368,9 +3410,12 @@ fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, win
             MotionProperty::Left => refinement.inset.left = Some(gpui::px(value).into()),
             MotionProperty::Top => refinement.inset.top = Some(gpui::px(value).into()),
         }
-        next = next.min(1000.0 / 30.0);
     }
-    wake_view_after(Duration::from_secs_f64(next.max(1.0) / 1000.0), window, cx);
+    if !behavior.loops.is_empty() {
+        const STEP_NS: u128 = 33_333_333;
+        next = next.min(Duration::from_nanos((STEP_NS - elapsed % STEP_NS) as u64));
+    }
+    wake_view_at(sampled + next, window, cx);
     text
 }
 
