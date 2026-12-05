@@ -2322,6 +2322,37 @@ fn paint_cell_text(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetric
     let _ = line.paint(origin, metrics.size.height, TextAlign::Left, None, window, cx);
 }
 
+/// One undecorated, single-color terminal segment. The shaped positions already
+/// include fallback fonts, bidi placement and ligature/combining-cluster offsets.
+fn paint_row_text(line: &ShapedLine, cell: Point<Pixels>, color: Hsla, metrics: CellMetrics, window: &mut Window) {
+    let origin = text_origin(line, cell, metrics);
+    let baseline = (metrics.size.height - line.ascent - line.descent) / 2.0 + line.ascent;
+    let mask = window.content_mask().bounds;
+    let mut pen = origin;
+    let mut previous_x = px(0.);
+    for run in &line.runs {
+        let mut clipped_size = None;
+        for glyph in &run.glyphs {
+            pen.x += glyph.position.x - previous_x;
+            previous_x = glyph.position.x;
+            // Inside the mask a positive font box intersects by construction. Only
+            // edge glyphs need GPUI's conservative font-box test (once per font run).
+            if !mask.contains(&pen) {
+                if pen.x >= mask.right() || pen.y >= mask.bottom() { continue; }
+                let size = *clipped_size.get_or_insert_with(|| window.text_system().bounding_box(run.font_id, line.font_size).size);
+                if !Bounds::new(pen, size).intersects(&mask) { continue; }
+            }
+            let at = pen + point(px(0.), baseline) + point(px(0.), glyph.position.y);
+            let result = if glyph.is_emoji {
+                window.paint_emoji_with_color(at, run.font_id, glyph.id, line.font_size, color)
+            } else {
+                window.paint_glyph(at, run.font_id, glyph.id, line.font_size, color)
+            };
+            if result.is_err() { return; } // ShapedLine::paint stops this segment on error, too.
+        }
+    }
+}
+
 // Force-width shaping moves glyph origins, but does not resize fallback glyphs.
 fn fallback_size(c: &vt::Cell, font: &Font, width: Pixels, ts: &gpui::WindowTextSystem) -> Option<Pixels> {
     if c.wide || c.text.is_ascii() {
@@ -2542,7 +2573,7 @@ enum RowOp {
     Bg { from: usize, to: usize, color: Hsla, selected: bool },
     Sprite { x: usize, text: String, color: Hsla },
     Icon { x: usize, offset: Point<Pixels>, font: FontId, glyph: GlyphId, size: Pixels, color: Hsla },
-    Text { x: usize, line: ShapedLine },
+    Text { x: usize, color: Hsla, line: ShapedLine },
     /// An underline in its style and color, a strikethrough in the text's color.
     Decoration { from: usize, to: usize, underline: Option<(vt::Underline, Hsla)>, strike: Option<Hsla> },
 }
@@ -2664,7 +2695,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
         let width = cell.width * if c.wide { 2.0 } else { (x - start) as f32 };
         let line = window.text_system().shape_line(text.into(), fitted_size.unwrap_or_else(|| px(crate::settings::font_size())), &[run], None)
             .with_cell_positions(&positions, width);
-        ops.push(RowOp::Text { x: start, line });
+        ops.push(RowOp::Text { x: start, color, line });
     }
     row_decorations(row, &mut ops);
     ops
@@ -2975,19 +3006,19 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     }
 
     let mut selection = Vec::new();
-    for (y, (_, ops, _)) in painted.iter().enumerate() {
-        for op in ops {
-            if let RowOp::Bg { from, to, color, selected } = op {
-                let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
-                let quad = fill(snap_box(b), *color);
-                if *selected {
-                    selection.push(quad);
-                } else {
-                    window.paint_quad(quad);
+    // Ordinary backgrounds are disjoint snapped cell intervals. Selected backgrounds
+    // must stay above negative-z images, not in this layer.
+    window.paint_layer(|window| {
+        for (y, (_, ops, _)) in painted.iter().enumerate() {
+            for op in ops {
+                if let RowOp::Bg { from, to, color, selected } = op {
+                    let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
+                    let quad = fill(snap_box(b), *color);
+                    if *selected { selection.push(quad); } else { window.paint_quad(quad); }
                 }
             }
         }
-    }
+    });
     paint_images(ImageLayer::BelowText, window);
 
     // Keep selection and search highlights visible over negative-z images.
@@ -3025,9 +3056,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
                 RowOp::Icon { x, offset, font, glyph, size, color } => {
                     let _ = window.paint_glyph(at(*x, y) + *offset, *font, *glyph, *size, *color);
                 }
-                RowOp::Text { x, line } => {
-                    paint_cell_text(line, at(*x, y), metrics, window, cx);
-                }
+                RowOp::Text { x, color, line } => paint_row_text(line, at(*x, y), *color, metrics, window),
                 RowOp::Decoration { from, to, underline, strike } => {
                     let width = cell.width * (to - from) as f32;
                     let line = |offset: Pixels, thickness: Pixels| snap_box(Bounds::new(at(*from, y) + point(px(0.0), offset), size(width, thickness)));
@@ -4894,6 +4923,105 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn paint_grid_mixed_layers_keep_selection_search_cursor_and_ime_visible() {
+        use super::*;
+        use base64::Engine as _;
+
+        struct Scene { grid: Rc<RefCell<Grid>>, search: bool }
+        impl Render for Scene {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (grid, search) = (self.grid.clone(), self.search);
+                canvas(|_, _, _| {}, move |bounds, _, w, cx| {
+                    let mut frame = grid.borrow_mut().vt.frame();
+                    if search { frame.search_spans.push(vt::SearchSpan { row: 0, start: 2, end: 2, selected: true }); }
+                    paint_grid(bounds, &grid, true, Some(frame), w, cx);
+                }).size_full()
+            }
+        }
+
+        // MacPlatform requires the process main thread. The geometry below samples
+        // solid areas only; Metal still composites the real Kitty texture and quads.
+        #[cfg(target_os = "macos")]
+        let platform = Arc::new(NoopTextSystem);
+        #[cfg(target_os = "linux")]
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
+        let handle = cx.open_window(size(px(320.), px(100.)), |w, cx| {
+            let term = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (26, 3), cx));
+            let grid = term.read(cx).grid.clone();
+            let mut g = grid.borrow_mut();
+            g.fit(26, 3, size(px(10.), px(20.)), w.scale_factor());
+            let mut theme = vt::theme();
+            theme.cursor = Rgb(0, 255, 0);
+            theme.selection_bg = Rgb(255, 255, 0);
+            g.vt.set_theme(theme);
+            let blue = base64::engine::general_purpose::STANDARD.encode([0,0,255].repeat(16));
+            g.vt.write(format!("\x1b_Ga=T,f=24,i=1,s=4,v=4,c=3,r=1,C=1,z=-1,q=2;{blue}\x1b\\").as_bytes());
+            g.vt.write("\x1b[H\x1b[48;2;255;0;0m    \x1b[0m\x1b[2;1H\x1b[4;9mA=>界😀 אבג\x1b[0m\x1b[3;1H".as_bytes());
+            g.vt.select_at(Some(vt::CellPosition { row: 0, col: 1 }), None, "cell").unwrap();
+            drop(g);
+            cx.new(|_| Scene { grid, search: false })
+        }).unwrap();
+        let capture = |cx: &mut HeadlessAppContext| handle.render_current_to_image(cx).unwrap();
+        let base = capture(&mut cx);
+        let (origin, scale) = handle.update(&mut cx, |v, w, _| (v.grid.borrow().origin, w.scale_factor())).unwrap();
+        let sample = |im: &image::RgbaImage, col: u32, row: u32| im.get_pixel(
+            ((f32::from(origin.x) + col as f32 * 10. + 5.) * scale) as u32,
+            ((f32::from(origin.y) + row as f32 * 20. + 2.) * scale) as u32,
+        ).0;
+        assert_eq!(sample(&base, 0, 0), [0,0,255,255], "negative Kitty image covers ordinary BG");
+        assert_eq!(sample(&base, 1, 0), [255,255,0,255], "selection covers the image");
+        assert_eq!(sample(&base, 3, 0), [255,0,0,255], "uncovered ordinary BG");
+        assert_eq!(sample(&base, 0, 2), [0,255,0,255], "focused block cursor");
+        handle.update(&mut cx, |v, _, cx| { v.search = true; v.grid.borrow_mut().marked = Some("IME".into()); cx.notify(); }).unwrap();
+        let overlays = capture(&mut cx);
+        assert_ne!(sample(&overlays, 2, 0), sample(&base, 2, 0), "search covers the image");
+        assert_eq!(sample(&overlays, 0, 2), sample(&base, 10, 2), "IME background covers the cursor");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn paint_grid_shaped_text_matches_gpui_pixels_at_a_clip_edge() {
+        use super::*;
+        let ts = Arc::new(gpui_wgpu::CosmicTextSystem::new(crate::settings::DEFAULT_FONT));
+        let mut cx = HeadlessAppContext::with_platform(ts, Arc::new(()), gpui_platform::current_headless_renderer);
+        cx.update(|cx| cx.text_system().add_fonts(crate::settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect()).unwrap());
+        let old = crate::settings::get();
+        let mut settings = (*old).clone();
+        settings.font_ligatures = true;
+        settings.terminal_rtl = true;
+        crate::settings::set(settings);
+        struct Text(bool);
+        impl Render for Text {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let direct = self.0;
+                div().size_full().bg(rgb(0)).child(canvas(|_, _, _| {}, move |b, _, w, cx| {
+                    let mut vt = Vt::new(40, 1);
+                    vt.write("\x1b[38;2;80;240;140mA=>x\u{301}界😀 \x1b[3;2mאבג".as_bytes());
+                    let metrics = cell_metrics(w);
+                    w.with_content_mask(Some(ContentMask { bounds: Bounds::new(b.origin + point(px(5.25), px(3.5)), b.size) }), |w| {
+                        for op in row_ops(&vt.frame().rows[0], metrics.size, None, w) {
+                            if let RowOp::Text { x, color, line } = op {
+                                let at = b.origin + point(metrics.size.width * x as f32 + px(0.25), px(2.));
+                                if direct { paint_row_text(&line, at, color, metrics, w); }
+                                else { paint_cell_text(&line, at, metrics, w, cx); }
+                            }
+                        }
+                    });
+                }).size_full())
+            }
+        }
+        let handle = cx.open_window(size(px(260.), px(40.)), |_, cx| cx.new(|_| Text(false))).unwrap();
+        let reference = handle.render_current_to_image(&mut cx).unwrap();
+        assert!(reference.pixels().any(|p| p[1] > 80), "reference contains ink");
+        handle.update(&mut cx, |v, _, cx| { v.0 = true; cx.notify(); }).unwrap();
+        let result = handle.render_current_to_image(&mut cx).unwrap();
+        assert!(reference == result, "same glyphs, colors, clusters and clipping as ShapedLine::paint");
+        crate::settings::set((*old).clone());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn kitty_images_stack_with_cell_backgrounds_and_glyphs_by_z() {
@@ -4986,7 +5114,7 @@ mod tests {
                             if wide { row.push(vt::Cell::default()); }
                             row.push(vt::Cell { text: "a".into(), fg: vt::Rgb(255, 255, 255), ..Default::default() });
                             for op in row_ops(&row, cell, None, window) {
-                                if let RowOp::Text { x, line } = op {
+                                if let RowOp::Text { x, line, .. } = op {
                                     line.paint(point(px(4.) + cell.width * x as f32, cell.height * y as f32), cell.height, TextAlign::Left, None, window, cx).unwrap();
                                 }
                             }
@@ -5016,7 +5144,7 @@ mod tests {
                 .map(|text| vt::Cell { text: text.into(), ..Default::default() }).collect();
             let ops = row_ops(&row, cell_size(window), None, window);
             let text: Vec<_> = ops.iter().filter_map(|op| match op {
-                RowOp::Text { x, line } => Some((*x, line.font_size)),
+                RowOp::Text { x, line, .. } => Some((*x, line.font_size)),
                 _ => None,
             }).collect();
             assert_eq!(text.len(), 7, "oversized fallback must break a same-style run");
@@ -5072,7 +5200,7 @@ mod tests {
                 let row = [vt::Cell { text: text.into(), wide, ..Default::default() }, vt::Cell::default()];
                 let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                    RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                    RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                     _ => None,
                 }).collect();
                 assert_eq!(runs, vec![(0, text)]);
@@ -5137,7 +5265,7 @@ mod tests {
         window.update(cx, |_, window, _| {
             let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
             let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                 _ => None,
             }).collect();
             assert_eq!(runs, vec![(0, "a=>b 42")]);
@@ -5163,7 +5291,7 @@ mod tests {
             ] {
                 let ops = row_ops(&row, size(px(8.), px(16.)), cursor, window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                    RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                    RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                     _ => None,
                 }).collect();
                 assert_eq!(runs, expected, "cursor: {cursor:?}");
@@ -5299,7 +5427,7 @@ mod tests {
         window.update(cx, |_, window, _| {
             let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, window);
             let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                 _ => None,
             }).collect();
             assert_eq!(runs, vec![(0, "a="), (2, ">"), (3, "b")]);
@@ -5323,7 +5451,7 @@ mod tests {
                 crate::settings::set(settings);
                 let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                    RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                    RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                     _ => None,
                 }).collect();
                 assert_eq!(runs, vec![(0, "界"), (2, "->"), (4, "😀"), (6, "=>"), (8, "中"), (10, "!=x")]);
@@ -5360,7 +5488,7 @@ mod tests {
                         assert!(rendered.contains('\u{f10d}'));
                         assert!(!ops.iter().any(|op| matches!(op, super::RowOp::Icon { .. })));
                         let positions: Vec<_> = ops.iter().filter_map(|op| match op {
-                            super::RowOp::Text { x, line } => { assert!(!line.text.is_empty()); Some(*x) }
+                            super::RowOp::Text { x, line, .. } => { assert!(!line.text.is_empty()); Some(*x) }
                             super::RowOp::Icon { x, .. } => Some(*x),
                             _ => None,
                         }).collect();
@@ -5383,7 +5511,7 @@ mod tests {
                     }).collect();
                     let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
                     assert_eq!(ops.len(), 1, "{text:?}");
-                    let super::RowOp::Text { x, line } = &ops[0] else { panic!("configured font was bypassed") };
+                    let super::RowOp::Text { x, line, .. } = &ops[0] else { panic!("configured font was bypassed") };
                     assert_eq!(*x, 0);
                     assert_eq!(line.text.as_ref(), text);
                 }
@@ -5402,7 +5530,7 @@ mod tests {
                     let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
                     assert_eq!(ops.iter().filter(|op| !matches!(op, super::RowOp::Decoration { .. })).count(), 1, "U+{code:X}");
                     match &ops[0] {
-                        super::RowOp::Text { x, line } => { assert_eq!(*x, 0); assert_eq!(line.text.as_ref(), text); }
+                        super::RowOp::Text { x, line, .. } => { assert_eq!(*x, 0); assert_eq!(line.text.as_ref(), text); }
                         super::RowOp::Icon { x, .. } => assert_eq!(*x, 0),
                         super::RowOp::Sprite { x, text: rendered, .. } => { assert_eq!(*x, 0); assert_eq!(*rendered, text); }
                         _ => panic!("PUA cell was not rendered: U+{code:X}"),
