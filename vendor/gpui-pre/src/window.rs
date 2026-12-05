@@ -1383,7 +1383,8 @@ struct SceneWake {
 }
 
 impl FramePacer {
-    // HERDR: both the throttled tick and the post-present rearm use the same cadence.
+    // HERDR: use `should_defer`'s tolerance to wake at the first acceptable tick;
+    // an earlier wake would spend another callback deferring the same scene.
     fn scene_deadline(&self, scene: Option<Duration>, policy: Option<Duration>) -> Option<Instant> {
         let interval = scene.filter(|interval| !interval.is_zero())?;
         Some(self.last_frame? + interval.max(policy.unwrap_or_default()).saturating_sub(FRAME_INTERVAL_TOLERANCE))
@@ -9516,20 +9517,16 @@ mod tests {
             advance(cx, 100);
             assert_eq!(platform.frame_wake_count(), after + 1);
 
-            // The deadline observed at the callback must also honor the stricter of the
-            // inactive, low-power and thermal caps, not just the fastest scene animation.
             let (slow, fast) = (Duration::from_millis(250), Duration::from_millis(50));
             let start = cx.executor().now();
+            let pacer = super::super::FramePacer { last_frame: Some(start) };
             for (inactive, power, thermal) in [
                 (true, PowerMode::Balanced, ThermalState::Nominal),
                 (false, PowerMode::LowPower, ThermalState::Nominal),
                 (false, PowerMode::Balanced, ThermalState::Serious),
             ] {
                 let limit = super::super::minimum_frame_interval(true, inactive, Some(slow), Some(slow), Some(slow), thermal, power);
-                let mut pacer = super::super::FramePacer::default();
-                assert!(!pacer.should_defer(start, limit.max(Some(fast))));
-                assert!(pacer.should_defer(start + fast, limit.max(Some(fast))));
-                assert!(!pacer.should_defer(start + slow, limit.max(Some(fast))));
+                assert_eq!(pacer.scene_deadline(Some(fast), limit), Some(start + slow - super::super::FRAME_INTERVAL_TOLERANCE));
             }
         }
 
