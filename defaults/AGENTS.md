@@ -1298,7 +1298,11 @@ Rules:
   `mods/workspace-chrome/spinner.svg`), or `.loop("opacity", { from:
   0.4, to: 1, period: 1200 })` (also width, height, left, top), and
   `.transition(...)` for changes: they run without your script and stop
-  when not shown. Timers are for data (a clock, a fetch), and only as often
+  when not shown. On a bare SVG (no children, background, border or shadow), a spin
+  or a single opacity pulse with default or linear easing can animate in the GPU
+  scene without redrawing the window; `.frames(...)` and container loops still
+  redraw their view at each step without running JS.
+  Timers are for data (a clock, a fetch), and only as often
   as what they show changes. Mod timers keep running while the window is
   hidden. To pause a stream or poll, check `window()?.visible` in the timer
   and stop when it turns false. Read it in `render` and restart when true.

@@ -3250,10 +3250,8 @@ pub(in crate::materialize) fn resolve_ops(
     (refinement, behavior, states, motions, slots)
 }
 
-// HERDR: looping animation, run here and never in the script. A view with a
-// loop asks to be drawn again when its next value is due (the next frame of
-// `frames`, ~30 fps for `loop`), so a spinner costs one native redraw of its
-// view per step and nothing while the view isn't drawn.
+// HERDR: pure SVG pulses animate in the scene. Text frames and fallback loops
+// instead wake their view for the next step without rerunning the script.
 struct Loop {
     property: MotionProperty,
     from: f32,
@@ -3354,8 +3352,8 @@ fn sprite_opacity_pulse(behavior: &Behavior, style: &StyleRefinement) -> Option<
     })
 }
 
-/// GPUI retains this token with the rendered view (including cached replay). When its
-/// last painted copy goes away, withdraw the request without retaining the view itself.
+/// Cached replay retains this token. Releasing it cancels only this owner's wake,
+/// not the wakes of other windows displaying the same view.
 struct LoopOwner;
 
 fn wake_view_at(at: Instant, window: &mut Window, cx: &mut App) {

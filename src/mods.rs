@@ -1815,7 +1815,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_snapshot_only_publishes_and_allocates_on_change() {
+    fn window_snapshot_only_publishes_on_change() {
         // The snapshot and revision are thread-local; start with an actual first publish.
         std::thread::spawn(|| {
             use crate::layout::Titlebar::{Layout, System};

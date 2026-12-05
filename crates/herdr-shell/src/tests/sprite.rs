@@ -7,6 +7,7 @@ const PAIR: &str = r##"return div().relative().size_full().bg('#000000')
     .child(svg('icon.svg').absolute().left(0).top(0).size(16).text_color('#ff0000').spin(900))
     .child(svg('icon.svg').absolute().left(24).top(0).size(16).text_color('#00ff00')
       .loop('opacity', {from:0.25, to:1, period:900, easing:'linear'}));"##;
+const SCENE_INSPECTED: &str = "scene inspected without rasterization";
 
 // This backend inspects the actual readback scene; it deliberately cannot supply pixels.
 struct SceneReader {
@@ -17,7 +18,7 @@ struct SceneReader {
 impl PlatformHeadlessRenderer for SceneReader {
     fn render_scene_to_image(&mut self, scene: &Scene, _: Size<DevicePixels>) -> anyhow::Result<image::RgbaImage> {
         self.sprites.borrow_mut().clone_from(&scene.monochrome_sprites);
-        anyhow::bail!("scene inspected without rasterization")
+        anyhow::bail!(SCENE_INSPECTED)
     }
 
     fn render_scene(&mut self, scene: &Scene, _: Size<DevicePixels>) -> anyhow::Result<()> {
@@ -60,9 +61,12 @@ impl Fixture {
         Self { cx, root, runtime, sprites, _assets: dir }
     }
 
+    fn assert_inspected(result: anyhow::Result<image::RgbaImage>) {
+        assert_eq!(result.unwrap_err().to_string(), SCENE_INSPECTED);
+    }
+
     fn sprites(&mut self) -> Vec<MonochromeSprite> {
-        let err = self.cx.capture_screenshot(self.root.into()).unwrap_err();
-        assert_eq!(err.to_string(), "scene inspected without rasterization");
+        Self::assert_inspected(self.cx.capture_screenshot(self.root.into()));
         self.sprites.borrow().clone()
     }
 
@@ -130,17 +134,21 @@ fn sprite_opacity_respects_clip_hover_theme_and_reduced_motion() {
 
 #[test]
 fn sprite_opacity_falls_back_when_more_than_the_mask_must_animate() {
-    let mut f = Fixture::new(r##"const p = { from:0.25, to:1, period:900 };
-        return div().size_full().child(svg('icon.svg').size(16).bg('#ffffff').loop('opacity',p))
-          .child(svg('icon.svg').size(16).loop('opacity',{...p, easing:'ease-in'}))
-          .child(div().size(10).bg('#ff0000').loop('opacity',p));"##, true);
-    let sprites = f.sprites();
-    assert_eq!(sprites.len(), 2);
-    assert!(sprites.iter().all(|s| s.animation == SpriteAnimationId::NONE));
-    let before = f.draws();
-    f.cx.run_until_parked();
-    f.tick(40);
-    assert!(f.draws() > before, "ineligible loops still wake their view");
+    for (element, svg_count) in [
+        ("svg('icon.svg').size(16).bg('#ffffff').loop('opacity', p)", 1),
+        ("svg('icon.svg').size(16).loop('opacity', {...p, easing:'ease-in'})", 1),
+        ("div().size(10).bg('#ff0000').loop('opacity', p)", 0),
+    ] {
+        let body = format!("const p = {{from:0.25, to:1, period:900}}; return div().size_full().child({element});");
+        let mut f = Fixture::new(&body, true);
+        let sprites = f.sprites();
+        assert_eq!(sprites.len(), svg_count, "{element}");
+        assert!(sprites.iter().all(|s| s.animation == SpriteAnimationId::NONE), "{element}");
+        f.cx.run_until_parked();
+        let before = f.draws();
+        f.tick(40);
+        assert!(f.draws() > before, "{element} must wake its view");
+    }
 }
 
 #[test]
@@ -173,8 +181,7 @@ fn sprite_shot_samples_clean_and_rebuilt_scenes_at_the_same_phase() {
     f.tick(225);
     for dirty in [false, true] {
         if dirty { f.cx.update_window(f.root.into(), |_, w, _| w.refresh()).unwrap(); }
-        let err = f.root.render_current_to_image(&mut f.cx).unwrap_err();
-        assert_eq!(err.to_string(), "scene inspected without rasterization");
+        Fixture::assert_inspected(f.root.render_current_to_image(&mut f.cx));
         let sprites = f.sprites.borrow();
         let spin = sprites.iter().find(|s| s.color.h == gpui::red().h).unwrap();
         let pulse = sprites.iter().find(|s| s.color.h == gpui::green().h).unwrap();
