@@ -2311,14 +2311,14 @@ fn glyph_x(cell_width: f32, face_width: f32) -> f32 {
     }
 }
 
-/// Where a cell's shaped text paints from: its baseline on the cell's, moved across by `glyph_x`.
-fn text_origin(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetrics) -> Point<Pixels> {
-    let gpui_baseline = (metrics.size.height - line.ascent - line.descent) / 2.0 + line.ascent;
-    origin + point(metrics.glyph_x, metrics.baseline - gpui_baseline)
+/// The shaped line's origin and baseline offset, aligned to the cell's baseline.
+fn text_origin(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetrics) -> (Point<Pixels>, Pixels) {
+    let baseline = (metrics.size.height - line.ascent - line.descent) / 2.0 + line.ascent;
+    (origin + point(metrics.glyph_x, metrics.baseline - baseline), baseline)
 }
 
 fn paint_cell_text(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetrics, window: &mut Window, cx: &mut App) {
-    let origin = text_origin(line, origin, metrics);
+    let (origin, _) = text_origin(line, origin, metrics);
     let _ = line.paint(origin, metrics.size.height, TextAlign::Left, None, window, cx);
 }
 
@@ -2326,8 +2326,7 @@ fn paint_cell_text(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetric
 /// include fallback fonts, bidi placement and ligature/combining-cluster offsets.
 /// Paint inside a `window.paint_layer` so all glyphs share one bounds-tree insertion.
 fn paint_row_text(line: &ShapedLine, cell: Point<Pixels>, color: Hsla, metrics: CellMetrics, window: &mut Window) {
-    let origin = text_origin(line, cell, metrics);
-    let baseline = (metrics.size.height - line.ascent - line.descent) / 2.0 + line.ascent;
+    let (origin, baseline) = text_origin(line, cell, metrics);
     let mask = window.content_mask().bounds;
     let mut pen = origin;
     let mut previous_x = px(0.);
@@ -3049,24 +3048,32 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             }
         }
     }
-    // A layer per grid, not per run or glyph. GPUI sorts a layer by primitive kind,
-    // so decoration quads that must cover glyphs belong in the following layer.
+    // A cell sprite may overlap a neighboring glyph. Paint it outside the glyph
+    // batch: GPUI sorts a layer by primitive kind rather than cell order.
     let mut has_decorations = false;
-    window.paint_layer(|window| {
-        for (y, (_, ops, _)) in painted.iter().enumerate() {
-            for op in ops {
+    let mut foreground = painted.iter().enumerate()
+        .flat_map(|(y, (_, ops, _))| ops.iter().map(move |op| (y, op))).peekable();
+    while let Some(&(y, op)) = foreground.peek() {
+        if let RowOp::Sprite { x, text, color } = op {
+            crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window);
+            foreground.next();
+            continue;
+        }
+        window.paint_layer(|window| {
+            while let Some(&(y, op)) = foreground.peek() {
                 match op {
+                    RowOp::Sprite { .. } => break,
                     RowOp::Bg { .. } => {}
-                    RowOp::Sprite { x, text, color } => crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window),
                     RowOp::Icon { x, offset, font, glyph, size, color } => {
                         let _ = window.paint_glyph(at(*x, y) + *offset, *font, *glyph, *size, *color);
                     }
                     RowOp::Text { x, color, line } => paint_row_text(line, at(*x, y), *color, metrics, window),
                     RowOp::Decoration { .. } => has_decorations = true,
                 }
+                foreground.next();
             }
-        }
-    });
+        });
+    }
     if has_decorations {
         window.paint_layer(|window| {
             for (y, (_, ops, _)) in painted.iter().enumerate() {
@@ -4925,7 +4932,7 @@ mod tests {
             };
             for column in [0.0, 1.0, 5.0] {
                 let cell = point(px(7.0 * column), px(34.0));
-                let at = text_origin(&line, cell, metrics);
+                let (at, _) = text_origin(&line, cell, metrics);
                 assert!(f32::from(at.x - cell.x - metrics.glyph_x).abs() < 1e-4, "column {column} at {scale}x: {:?}", at.x);
                 if cfg!(target_os = "macos") {
                     let placed = quarter(f32::from(at.x) * scale) - quarter(f32::from(cell.x) * scale);
@@ -4996,8 +5003,7 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn paint_grid_mixed_layers_batch_overhanging_glyphs_below_decorations() {
+    fn check_overhanging_grid(input: &str, check: fn(&gpui::Scene, &image::RgbaImage)) {
         use super::*;
         use std::borrow::Cow;
 
@@ -5016,33 +5022,25 @@ mod tests {
             fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode { TextRenderingMode::Grayscale }
             fn glyph_raster_bounds(&self, p: &RenderGlyphParams) -> anyhow::Result<Bounds<DevicePixels>> {
                 let dev = |n: f32| DevicePixels((n * p.scale_factor).round() as i32);
-                Ok(Bounds::new(point(dev(0.), dev(-12.)), size(dev(14.), dev(24.))))
+                Ok(Bounds::new(point(dev(-3.), dev(-12.)), size(dev(14.), dev(24.))))
             }
             fn rasterize_glyph(&self, _: &RenderGlyphParams, b: Bounds<DevicePixels>) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
                 Ok((b.size, vec![255; (b.size.width.0 * b.size.height.0) as usize]))
             }
         }
 
-        struct CheckOrder(Box<dyn PlatformHeadlessRenderer>);
+        struct CheckOrder(Box<dyn PlatformHeadlessRenderer>, fn(&Scene, &image::RgbaImage));
         impl PlatformHeadlessRenderer for CheckOrder {
             fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> { self.0.sprite_atlas() }
             fn render_scene(&mut self, s: &Scene, sz: Size<DevicePixels>) -> anyhow::Result<()> { self.0.render_scene(s, sz) }
             fn render_scene_to_image(&mut self, s: &Scene, sz: Size<DevicePixels>) -> anyhow::Result<image::RgbaImage> {
-                let glyphs = &s.monochrome_sprites;
-                assert_eq!(glyphs.len(), 16, "eight visible glyphs on each of two rows");
-                let order = glyphs[0].order;
-                assert!(glyphs.iter().all(|g| g.order == order), "overlapping glyphs across rows must share one draw order");
-                let underline = s.quads.iter().find(|q| q.background == rgb(0xff0000).into()).expect("red underline");
-                let p = underline.bounds.center();
-                assert!(glyphs.iter().any(|g| g.bounds.contains(&p)), "underline sample must cross ink");
-                assert!(underline.order > order, "decoration must paint above cell glyphs");
                 let image = self.0.render_scene_to_image(s, sz)?;
-                assert_eq!(image.get_pixel(p.x.0 as u32, p.y.0 as u32).0, [255, 0, 0, 255], "underline covers green ink");
+                (self.1)(s, &image);
                 Ok(image)
             }
         }
-        let mut cx = HeadlessAppContext::with_platform(Arc::new(OverhangingGlyphs), Arc::new(()), || {
-            Ok(gpui_platform::current_headless_renderer()?.map(|r| Box::new(CheckOrder(r)) as Box<dyn PlatformHeadlessRenderer>))
+        let mut cx = HeadlessAppContext::with_platform(Arc::new(OverhangingGlyphs), Arc::new(()), move || {
+            Ok(gpui_platform::current_headless_renderer()?.map(|r| Box::new(CheckOrder(r, check)) as Box<dyn PlatformHeadlessRenderer>))
         });
         struct GridView(Rc<RefCell<Grid>>);
         impl Render for GridView {
@@ -5055,10 +5053,47 @@ mod tests {
             let term = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (10, 2), cx));
             let grid = term.read(cx).grid.clone();
             grid.borrow_mut().fit(10, 2, size(px(8.), px(20.)), w.scale_factor());
-            grid.borrow_mut().vt.write(b"\x1b[?25l\x1b[38;2;0;255;0;4;58;2;255;0;0mXXXXXXXX\x1b[24m\r\nXXXXXXXX");
+            grid.borrow_mut().vt.write(input.as_bytes());
             cx.new(|_| GridView(grid))
         }).unwrap();
         h.render_current_to_image(&mut cx).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn paint_grid_mixed_layers_batch_overhanging_glyphs_below_decorations() {
+        use super::*;
+        check_overhanging_grid("\x1b[?25l\x1b[38;2;0;255;0;4;58;2;255;0;0mXXXXXXXX\x1b[24m\r\nXXXXXXXX", |s, image| {
+            let glyphs = &s.monochrome_sprites;
+            assert_eq!(glyphs.len(), 16, "eight visible glyphs on each of two rows");
+            let order = glyphs[0].order;
+            assert!(glyphs.iter().all(|g| g.order == order), "overlapping glyphs across rows must share one draw order");
+            let underline = s.quads.iter().find(|q| q.background == rgb(0xff0000).into()).expect("red underline");
+            let p = underline.bounds.center();
+            assert!(glyphs.iter().any(|g| g.bounds.contains(&p)), "underline sample must cross ink");
+            assert!(underline.order > order, "decoration must paint above cell glyphs");
+            assert_eq!(image.get_pixel(p.x.0 as u32, p.y.0 as u32).0, [255, 0, 0, 255], "underline covers green ink");
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn paint_grid_mixed_layers_respect_cell_sprite_order_in_both_directions() {
+        use super::*;
+        let input = "\x1b[?25l\x1b[38;2;0;255;0mX\x1b[38;2;255;0;0m█\r\n\x1b[38;2;255;255;0m█\x1b[38;2;0;0;255mX";
+        check_overhanging_grid(input, |s, image| {
+            for (ink, block, expected, order) in [
+                (0x00ff00, 0xff0000, [255, 0, 0, 255], "glyph then block"),
+                (0x0000ff, 0xffff00, [0, 0, 255, 255], "block then glyph"),
+            ] {
+                let glyph = s.monochrome_sprites.iter().find(|g| g.color == rgb(ink).into()).unwrap();
+                let block = s.quads.iter().find(|q| q.background == rgb(block).into()).unwrap();
+                let overlap = glyph.bounds.intersect(&block.bounds);
+                assert!(!overlap.is_empty(), "{order}: sample must be inside both primitives");
+                let p = overlap.center();
+                assert_eq!(image.get_pixel(p.x.0 as u32, p.y.0 as u32).0, expected, "{order}: later cell must cover earlier ink");
+            }
+        });
     }
 
     #[cfg(target_os = "linux")]
