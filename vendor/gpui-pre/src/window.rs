@@ -8401,7 +8401,7 @@ impl AnyWindowHandle {
             }
         }
 
-        self.update(cx, |_, window, _| {
+        self.update(cx, |_, window, cx| {
             if window.invalidator.is_dirty()
                 || !window.dirty_views.is_empty()
                 || !window.next_frame_callbacks.borrow().is_empty()
@@ -8409,6 +8409,11 @@ impl AnyWindowHandle {
             {
                 window.platform_window.schedule_frame();
                 window.invalidator.wake_platform();
+            }
+            // HERDR: a capture can settle a new scene without a platform present.
+            // Sample the same clock as present, without requesting another draw.
+            if window.scene_animation_interval.get().is_some() {
+                window.advance_scene_animations(cx);
             }
             window.render_to_image()
         })?
