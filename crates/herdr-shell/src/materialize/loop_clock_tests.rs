@@ -76,6 +76,32 @@ fn loop_clock_keeps_90ms_text_frames_and_cancels_on_release(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn loop_clock_closing_one_window_keeps_the_shared_view_animating(cx: &mut TestAppContext) {
+    let a = cx.add_window(|_, _| Frames::new(90.));
+    advance(cx, 0);
+    let view = a.root(cx).unwrap();
+    let shown = cx.read(|cx| view.read(cx).shown.clone());
+    let count_a = shown.borrow().len();
+    let b = cx.update(|cx| cx.open_window(Default::default(), |_, _| view.clone())).unwrap();
+    advance(cx, 0);
+    assert!(shown.borrow().len() > count_a, "the second window rendered the same entity");
+    b.update(cx, |_, window, _| window.remove_window()).unwrap();
+    advance(cx, 0);
+    let before = shown.borrow().len();
+    advance(cx, 89);
+    assert_eq!(shown.borrow().len(), before);
+    advance(cx, 1);
+    advance(cx, 90);
+    assert_eq!(&shown.borrow()[before..], &["B", "C"], "the first window keeps its own wake");
+    a.update(cx, |_, window, _| window.remove_window()).unwrap();
+    advance(cx, 0);
+    cx.read(|cx| {
+        let clock = cx.global::<super::LoopClock>();
+        assert!(clock.pending.is_empty() && clock.timer.is_none(), "closing the last window withdraws its wake");
+    });
+}
+
+#[gpui::test]
 fn loop_clock_staggered_views_draw_together(cx: &mut TestAppContext) {
     struct Pair(Entity<Frames>, Option<Entity<Frames>>, Rc<Cell<usize>>);
     impl Render for Pair {

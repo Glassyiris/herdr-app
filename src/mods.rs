@@ -730,10 +730,6 @@ pub(crate) struct WindowSnapshot {
     pub visible: bool,
 }
 
-impl WindowSnapshot {
-    fn to_json(self) -> Value { json!(self) }
-}
-
 pub struct Snapshot {
     pub layout: Value,
     pub layout_options: Value,
@@ -894,7 +890,7 @@ pub fn publish_floats(v: Value) -> bool {
 pub(crate) fn publish_window(state: WindowSnapshot) -> bool {
     publish_changed("window", |s| {
         if s.published_window == Some(state) { return false; }
-        s.window = state.to_json();
+        s.window = json!(state);
         s.published_window = Some(state);
         true
     })

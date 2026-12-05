@@ -795,14 +795,14 @@ fn materialize_node(
     let (mut refinement, behavior, states, motions, slot_specs) = resolve_ops(arena, node);
     let motion_identity = motion_element_id(id, behavior.key.clone(), &component);
     apply_motion(motion_identity, &motions, &mut refinement, window, cx);
-    let sprite_easing = if matches!(component, Component::Svg(_))
+    let sprite_pulse = if matches!(component, Component::Svg(_))
         && node.children().is_empty() && slot_specs.is_empty() && motions.is_empty()
     {
-        sprite_opacity_easing(&behavior, &refinement)
+        sprite_opacity_pulse(&behavior, &refinement)
     } else {
         None
     };
-    let frame_text = if sprite_easing.is_none() {
+    let frame_text = if sprite_pulse.is_none() {
         apply_loops(&behavior, &mut refinement, window, cx)
     } else {
         None
@@ -908,7 +908,7 @@ fn materialize_node(
                 refinement,
                 behavior,
                 states,
-                sprite_easing,
+                sprite_pulse,
                 children,
                 slots,
                 slot_specs,
@@ -1056,7 +1056,7 @@ struct MaterializeParts {
     refinement: StyleRefinement,
     behavior: Behavior,
     states: StateStyles,
-    sprite_easing: Option<gpui::Easing>,
+    sprite_pulse: Option<gpui::TimedTransformation>,
     children: Children,
     slots: Slots,
     slot_specs: SlotSpecs,
@@ -1763,7 +1763,7 @@ fn materialize_media_component(
     let MaterializeParts {
         refinement,
         behavior,
-        sprite_easing,
+        sprite_pulse,
         ..
     } = *parts;
     match component {
@@ -1785,16 +1785,8 @@ fn materialize_media_component(
                         Duration::from_secs_f64(ms / 1000.0), gpui::Transformation::default(),
                     ).with_max_fps(SPRITE_FPS));
                 }
-            } else if let Some(easing) = sprite_easing {
-                let pulse = &behavior.loops[0];
-                let from = gpui::Transformation::alpha(pulse.from);
-                image = if checking() {
-                    image.with_transformation(from)
-                } else {
-                    image.with_timed_transformation(gpui::TimedTransformation::new(Duration::from_secs_f64(pulse.period / 1000.0))
-                        .from(from).to(gpui::Transformation::alpha(pulse.to))
-                        .alternate().with_alpha_easing(easing).with_max_fps(SPRITE_FPS))
-                };
+            } else if let Some(pulse) = sprite_pulse {
+                image = image.with_timed_transformation(pulse);
             }
             image.into_any_element()
         }
@@ -3273,7 +3265,7 @@ struct Loop {
 /// Loop phases and pending wakes belong to one App, including in deterministic tests.
 struct LoopClock {
     epoch: Instant,
-    pending: std::collections::HashMap<gpui::EntityId, (Instant, gpui::WeakEntity<LoopOwner>)>,
+    pending: std::collections::HashMap<gpui::EntityId, (gpui::EntityId, Instant, gpui::WeakEntity<LoopOwner>)>,
     timer: Option<(Instant, gpui::Task<()>)>,
 }
 
@@ -3287,18 +3279,15 @@ impl LoopClock {
     }
 
     fn request(&mut self, view: gpui::EntityId, owner: gpui::WeakEntity<LoopOwner>, at: Instant, cx: &App) {
-        self.pending.entry(view).and_modify(|(due, current)| {
-            *due = (*due).min(at);
-            if current.entity_id() != owner.entity_id() { *current = owner.clone(); }
-        }).or_insert((at, owner));
+        self.pending.entry(owner.entity_id()).and_modify(|(_, due, _)| *due = (*due).min(at))
+            .or_insert((view, at, owner));
         if self.timer.as_ref().is_none_or(|(due, _)| at < *due) {
             self.arm(Some(at), cx);
         }
     }
 
-    fn cancel(&mut self, view: gpui::EntityId, owner: gpui::EntityId, cx: &App) {
-        if self.pending.get(&view).is_some_and(|(_, current)| current.entity_id() == owner)
-            && let Some((at, _)) = self.pending.remove(&view)
+    fn cancel(&mut self, owner_id: gpui::EntityId, cx: &App) {
+        if let Some((_, at, _)) = self.pending.remove(&owner_id)
             && self.timer.as_ref().is_some_and(|(due, _)| *due == at)
         {
             self.arm(self.next_deadline(), cx);
@@ -3306,7 +3295,7 @@ impl LoopClock {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.pending.values().map(|(due, _)| *due).min()
+        self.pending.values().map(|(_, due, _)| *due).min()
     }
 
     fn arm(&mut self, deadline: Option<Instant>, cx: &App) {
@@ -3317,17 +3306,21 @@ impl LoopClock {
             let wait = cx.background_executor().timer(at.saturating_duration_since(cx.background_executor().now()));
             let task = cx.spawn(async move |cx| {
                 wait.await;
-                cx.update(|cx| cx.update_global::<Self, _>(|clock, cx| {
-                    clock.timer.take();
-                    let now = cx.background_executor().now();
-                    clock.pending.retain(|view, (due, owner)| {
-                        if !owner.is_upgradable() { return false; }
-                        if *due > now { return true; }
-                        wake_view_now(*view, cx);
-                        false
+                cx.update(|cx| {
+                    let mut views = SmallVec::<[gpui::EntityId; 4]>::new();
+                    cx.update_global::<Self, _>(|clock, cx| {
+                        clock.timer.take();
+                        let now = cx.background_executor().now();
+                        clock.pending.retain(|_, (view, due, owner)| {
+                            if !owner.is_upgradable() { return false; }
+                            if *due > now { return true; }
+                            if !views.contains(view) { views.push(*view); }
+                            false
+                        });
+                        clock.arm(clock.next_deadline(), cx);
                     });
-                    clock.arm(clock.next_deadline(), cx);
-                }));
+                    for view in views { cx.notify(view); }
+                });
             });
             (at, task)
         });
@@ -3337,7 +3330,7 @@ impl LoopClock {
 const SPRITE_FPS: f32 = 15.0;
 
 /// Timed alpha modulates the SVG mask, not the element's background, border or shadow.
-fn sprite_opacity_easing(behavior: &Behavior, style: &StyleRefinement) -> Option<gpui::Easing> {
+fn sprite_opacity_pulse(behavior: &Behavior, style: &StyleRefinement) -> Option<gpui::TimedTransformation> {
     let [pulse] = behavior.loops.as_slice() else { return None };
     if pulse.property != MotionProperty::Opacity || behavior.spin.is_some() || behavior.frames.is_some()
         || !(0.0..=1.0).contains(&pulse.from) || !(0.0..=1.0).contains(&pulse.to) || pulse.period <= 0.0
@@ -3346,16 +3339,19 @@ fn sprite_opacity_easing(behavior: &Behavior, style: &StyleRefinement) -> Option
     {
         return None;
     }
-    match pulse.easing.as_str() {
-        "linear" => Some(gpui::Easing::Linear),
-        "ease-in-out" => Some(gpui::Easing::EaseInOut),
-        _ => None,
-    }
-}
-
-/// Invalidate the native view, without marking its script snapshot dirty.
-fn wake_view_now(view: gpui::EntityId, cx: &mut App) {
-    cx.notify(view);
+    let easing = match pulse.easing.as_str() {
+        "linear" => gpui::Easing::Linear,
+        "ease-in-out" => gpui::Easing::EaseInOut,
+        _ => return None,
+    };
+    let from = gpui::Transformation::alpha(pulse.from);
+    Some(if checking() {
+        from.into()
+    } else {
+        gpui::TimedTransformation::new(Duration::from_secs_f64(pulse.period / 1000.0))
+            .from(from).to(gpui::Transformation::alpha(pulse.to))
+            .alternate().with_alpha_easing(easing).with_max_fps(SPRITE_FPS)
+    })
 }
 
 /// GPUI retains this token with the rendered view (including cached replay). When its
@@ -3369,7 +3365,7 @@ fn wake_view_at(at: Instant, window: &mut Window, cx: &mut App) {
     let owner = window.use_keyed_state(("shell-loop-clock", view), cx, |_, cx| {
         let id = cx.entity_id();
         cx.on_release(move |_: &mut LoopOwner, cx| {
-            cx.update_global::<LoopClock, _>(|clock, cx| clock.cancel(view, id, cx));
+            cx.update_global::<LoopClock, _>(|clock, cx| clock.cancel(id, cx));
         }).detach();
         LoopOwner
     });
@@ -3384,14 +3380,15 @@ fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, win
     }
     let sampled = cx.background_executor().now();
     let epoch = if checking() { sampled } else { LoopClock::epoch(cx, sampled) };
-    let elapsed = (sampled - epoch).as_nanos();
-    let now = (sampled - epoch).as_secs_f64() * 1000.0;
+    let elapsed = sampled - epoch;
+    let nanos = elapsed.as_nanos();
+    let now = elapsed.as_secs_f64() * 1000.0;
     // Integer deadlines prevent rounding a nearly-due tick back onto the current tick.
     let mut next = Duration::MAX;
     let text = behavior.frames.as_ref().map(|(ms, list)| {
         let period = Duration::from_secs_f64(ms / 1000.0).as_nanos();
-        next = Duration::from_nanos((period - elapsed % period) as u64);
-        (((elapsed / period) % list.len() as u128) as usize, list.as_slice())
+        next = Duration::from_nanos((period - nanos % period) as u64);
+        (((nanos / period) % list.len() as u128) as usize, list.as_slice())
     });
     for l in &behavior.loops {
         let phase = (now % l.period) / l.period;
@@ -3413,7 +3410,7 @@ fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, win
     }
     if !behavior.loops.is_empty() {
         const STEP_NS: u128 = 33_333_333;
-        next = next.min(Duration::from_nanos((STEP_NS - elapsed % STEP_NS) as u64));
+        next = next.min(Duration::from_nanos((STEP_NS - nanos % STEP_NS) as u64));
     }
     wake_view_at(sampled + next, window, cx);
     text
