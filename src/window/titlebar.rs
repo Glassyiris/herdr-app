@@ -73,7 +73,7 @@ impl AppWindow {
     }
 
     /// What mods know about the window: `window()`.
-    pub(super) fn window_json(&self, window: &Window) -> Value {
+    pub(super) fn window_snapshot(&self, window: &Window) -> mods::WindowSnapshot {
         let platform = if cfg!(target_os = "macos") {
             "macos"
         } else if cfg!(windows) {
@@ -81,21 +81,18 @@ impl AppWindow {
         } else {
             "linux"
         };
+        let titlebar = self.titlebar();
         // Window buttons are the layout's to draw only where the system draws none.
         let buttons = if cfg!(windows) {
-            self.titlebar() == Titlebar::Layout
+            titlebar == Titlebar::Layout
         } else {
             !cfg!(target_os = "macos") && matches!(window.window_decorations(), Decorations::Client { .. })
         };
-        json!({
-            "platform": platform,
-            "titlebar": if self.titlebar() == Titlebar::Layout { "none" } else { "system" },
-            "buttons": buttons,
-            "maximized": window.is_maximized(),
-            "fullscreen": window.is_fullscreen(),
-            "active": self.window_active,
-            "visible": window.is_visible(),
-        })
+        mods::WindowSnapshot {
+            platform, titlebar, buttons,
+            maximized: window.is_maximized(), fullscreen: window.is_fullscreen(),
+            active: self.window_active, visible: window.is_visible(),
+        }
     }
 
     /// Makes a node move the window when dragged and maximize it on a double-click.

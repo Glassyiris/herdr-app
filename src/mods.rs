@@ -719,6 +719,21 @@ thread_local! {
     static OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct WindowSnapshot {
+    pub platform: &'static str,
+    pub titlebar: crate::layout::Titlebar,
+    pub buttons: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub active: bool,
+    pub visible: bool,
+}
+
+impl WindowSnapshot {
+    fn to_json(self) -> Value { json!(self) }
+}
+
 pub struct Snapshot {
     pub layout: Value,
     pub layout_options: Value,
@@ -735,12 +750,13 @@ pub struct Snapshot {
     pub floats: Value,
     /// { platform, titlebar, buttons, maximized, fullscreen, active, visible }.
     pub window: Value,
+    published_window: Option<WindowSnapshot>,
 }
 
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
+        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null, published_window: None }
     }
 }
 
@@ -875,8 +891,13 @@ pub fn terminal_address(word: &str, source: &str) -> Option<String> {
 pub fn publish_floats(v: Value) -> bool {
     publish("floats", |s| (std::mem::replace(&mut s.floats, v.clone()), v))
 }
-pub fn publish_window(v: Value) -> bool {
-    publish("window", |s| (std::mem::replace(&mut s.window, v.clone()), v))
+pub(crate) fn publish_window(state: WindowSnapshot) -> bool {
+    publish_changed("window", |s| {
+        if s.published_window == Some(state) { return false; }
+        s.window = state.to_json();
+        s.published_window = Some(state);
+        true
+    })
 }
 pub fn publish_focused(mut v: Value) -> bool {
     publish("focused", |s| {
@@ -1796,6 +1817,29 @@ fn picked_files(paths: Option<Vec<PathBuf>>) -> herdr_shell::HostResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_snapshot_only_publishes_and_allocates_on_change() {
+        // The snapshot and revision are thread-local; start with an actual first publish.
+        std::thread::spawn(|| {
+            use crate::layout::Titlebar::{Layout, System};
+            let first = WindowSnapshot { platform: "macos", titlebar: Layout, buttons: false, maximized: false, fullscreen: false, active: true, visible: true };
+            SNAPSHOT.with_borrow(|s| assert!(s.window.is_null()));
+            for (i, state) in [first, WindowSnapshot { visible: false, ..first }, first,
+                WindowSnapshot { active: false, ..first }, first, WindowSnapshot { maximized: true, ..first }, first,
+                WindowSnapshot { fullscreen: true, ..first }, first, WindowSnapshot { titlebar: System, ..first }, first,
+                WindowSnapshot { buttons: true, ..first }, first, WindowSnapshot { platform: "windows", ..first }].into_iter().enumerate() {
+                assert!(publish_window(state));
+                let buffer = SNAPSHOT.with_borrow(|s| {
+                    assert_eq!(s.window, json!({"platform": state.platform, "titlebar": if state.titlebar == Layout { "none" } else { "system" }, "buttons": state.buttons, "maximized": state.maximized, "fullscreen": state.fullscreen, "active": state.active, "visible": state.visible}));
+                    s.window["platform"].as_str().unwrap().as_ptr()
+                });
+                assert!(!publish_window(state));
+                SNAPSHOT.with_borrow(|s| assert_eq!(s.window["platform"].as_str().unwrap().as_ptr(), buffer, "unmodified JSON stays in place"));
+                REVISIONS.with_borrow(|r| assert_eq!(r["window"], i as u64 + 1));
+            }
+        }).join().unwrap();
+    }
 
     #[test]
     fn wsl_host_exec_preserves_explicit_cwd_and_guest_output_bytes() {
